@@ -726,6 +726,7 @@ pub async fn create_agent_session(
                 options.enable_extensions,
                 &settings_manager.get_extensions_enabled(),
                 &web_search,
+                &settings_manager.get_web_fetch_config(),
             )
             .unwrap_or_default()
         }

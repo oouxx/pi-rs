@@ -72,9 +72,9 @@ pub const BUILTIN_EXTENSION_IDS: [&str; 2] = ["subagent", "web_search"];
 /// - `true` → 注册
 /// - `false` → 不注册（与缺失相同，但可显式覆盖上层 scope）
 ///
-/// `web_search` 是 settings 的 `webSearch` 段（调用方已把 `ModelRuntime`
-/// 解析到的 DeepSeek 凭据填进 `deepseek.apiKey`），决定 `web_search` 扩展用
-/// 哪个后端。
+/// `web_search` / `web_fetch` 分别是 settings 的 `webSearch` / `webFetch` 段
+/// （调用方已把 `ModelRuntime` 解析到的 DeepSeek 凭据填进 `deepseek.apiKey`），
+/// 两个工具的后端各自独立选择。
 ///
 /// 全关时返回 `Some(空 registry)` 而非 `None`：discovery 仍然开着，只是没有
 /// 任何内置扩展。
@@ -82,6 +82,7 @@ pub fn builtin_extension_registry(
     enable: bool,
     enabled: &std::collections::HashMap<String, bool>,
     web_search: &pi_extensions::web_search::WebSearchConfig,
+    web_fetch: &pi_extensions::web_search::WebFetchConfig,
 ) -> Option<ExtensionRegistry> {
     if !enable {
         return None;
@@ -96,8 +97,9 @@ pub fn builtin_extension_registry(
     }
     if is_enabled("web_search") {
         reg.register(
-            Box::new(pi_extensions::web_search::WebSearchExtension::from_config(
+            Box::new(pi_extensions::web_search::WebSearchExtension::from_configs(
                 web_search,
+                web_fetch,
             )),
             create_builtin_source_info("web_search"),
         );
@@ -118,8 +120,8 @@ mod tests {
             .iter()
             .map(|id| ((*id).to_string(), true))
             .collect();
-        let reg =
-            builtin_extension_registry(true, &enabled, &Default::default()).expect("registry");
+        let reg = builtin_extension_registry(true, &enabled, &Default::default(), &Default::default())
+            .expect("registry");
         let tools: Vec<&str> = reg.tools().iter().map(|t| t.name.as_str()).collect();
         for name in ["subagent", "web_search", "web_fetch"] {
             assert!(tools.contains(&name), "missing tool {name}: {tools:?}");
@@ -142,6 +144,7 @@ mod tests {
             true,
             &std::collections::HashMap::new(),
             &Default::default(),
+            &Default::default(),
         )
         .expect("registry");
         assert!(reg.tools().is_empty(), "built-ins must be opt-in");
@@ -154,7 +157,8 @@ mod tests {
         let mut enabled = std::collections::HashMap::new();
         enabled.insert("subagent".to_string(), true);
         let reg =
-            builtin_extension_registry(true, &enabled, &Default::default()).expect("registry");
+            builtin_extension_registry(true, &enabled, &Default::default(), &Default::default())
+                .expect("registry");
         let tools: Vec<&str> = reg.tools().iter().map(|t| t.name.as_str()).collect();
         assert!(tools.contains(&"subagent"), "subagent on: {tools:?}");
         assert!(!tools.contains(&"web_search"), "web_search off: {tools:?}");
@@ -163,7 +167,8 @@ mod tests {
         let mut disabled = std::collections::HashMap::new();
         disabled.insert("subagent".to_string(), false);
         let reg =
-            builtin_extension_registry(true, &disabled, &Default::default()).expect("registry");
+            builtin_extension_registry(true, &disabled, &Default::default(), &Default::default())
+                .expect("registry");
         assert!(reg.tools().is_empty());
     }
 

@@ -1,4 +1,4 @@
-use pi_extensions::web_search::WebSearchConfig;
+use pi_extensions::web_search::{WebFetchConfig, WebSearchConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -307,11 +307,14 @@ pub struct Settings {
     /// Global/project objects merge per key so a project can override a single
     /// extension without dropping the rest.
     pub extensions_enabled: Option<HashMap<String, bool>>,
-    /// `web_search` 扩展的后端配置（pi-rs 扩展；TS 原版只有本地 Ollama）。
+    /// `web_search` 工具的后端配置（pi-rs 扩展；TS 原版只有本地 Ollama）。
     /// 全局/项目两层按外层键浅合并，因此项目层可以只覆盖 `provider`，
-    /// 或整段覆盖 `deepseek` / `ollama`。
+    /// 或整段覆盖 `deepseek` / `searxng` / `ollama`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchConfig>,
+    /// `web_fetch` 工具的后端配置，与 `webSearch` 独立（pi-rs 扩展）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_fetch: Option<WebFetchConfig>,
     pub skills: Option<Vec<String>>,
     pub prompts: Option<Vec<String>>,
     pub themes: Option<Vec<String>>,
@@ -1565,6 +1568,13 @@ impl SettingsManager {
         self.settings.web_search.clone().unwrap_or_default()
     }
 
+    /// `web_fetch` backend configuration (`webFetch`), independent from
+    /// `webSearch` (e.g. SearXNG for search + Crawl4AI for fetch).
+    #[must_use]
+    pub fn get_web_fetch_config(&self) -> WebFetchConfig {
+        self.settings.web_fetch.clone().unwrap_or_default()
+    }
+
     pub fn set_extensions(&mut self, extensions: Vec<String>) {
         self.global_settings.extensions = Some(extensions);
         self.mark_modified("extensions", None);
@@ -2009,7 +2019,8 @@ mod tests {
     }
 
     /// `webSearch` 由 settings.json 的 camelCase 段解析，且全局/项目两层按外层
-    /// 键浅合并：项目层只写 `provider` 时，全局的 `deepseek`/`ollama` 段保留。
+    /// 键浅合并：项目层只写 `provider` 时，全局的 `searxng`/`deepseek`/`ollama`
+    /// 段保留。
     #[test]
     fn test_web_search_config_parses_and_merges() {
         let base: Settings = serde_json::from_value(serde_json::json!({
@@ -2018,6 +2029,11 @@ mod tests {
                 "deepseek": {
                     "baseUrl": "https://api.deepseek.com",
                     "apiKey": "${DEEPSEEK_API_KEY}"
+                },
+                "searxng": {
+                    "baseUrl": "http://localhost:8080",
+                    "language": "zh-CN",
+                    "safeSearch": 1
                 },
                 "ollama": { "host": "http://localhost:11434" }
             }
@@ -2036,10 +2052,52 @@ mod tests {
             Some("https://api.deepseek.com")
         );
         assert_eq!(deepseek.api_key.as_deref(), Some("${DEEPSEEK_API_KEY}"));
+        let searxng = config.searxng.expect("searxng section kept");
+        assert_eq!(searxng.base_url.as_deref(), Some("http://localhost:8080"));
+        assert_eq!(searxng.language.as_deref(), Some("zh-CN"));
+        assert_eq!(searxng.safe_search, Some(1));
         assert_eq!(
             config.ollama.expect("ollama section kept").host.as_deref(),
             Some("http://localhost:11434")
         );
+    }
+
+    /// `webFetch` 与 `webSearch` 彼此独立：搜索走 SearXNG、抓取走 Crawl4AI。
+    #[test]
+    fn test_web_fetch_config_parses_independently() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "webSearch": {
+                "provider": "searxng",
+                "searxng": { "baseUrl": "http://searx:8080" }
+            },
+            "webFetch": {
+                "provider": "crawl4ai",
+                "crawl4ai": {
+                    "baseUrl": "http://crawl:11235",
+                    "apiKey": "${CRAWL4AI_TOKEN}",
+                    "filter": "bm25",
+                    "query": "价格 参数"
+                }
+            }
+        }))
+        .expect("settings parse");
+        let manager = SettingsManager::new(
+            Box::new(InMemorySettingsStorage::new()),
+            settings,
+            Settings::default(),
+        );
+
+        let search = manager.get_web_search_config();
+        assert_eq!(search.provider.as_deref(), Some("searxng"));
+        assert!(search.searxng.is_some(), "搜索段不受 webFetch 影响");
+
+        let fetch = manager.get_web_fetch_config();
+        assert_eq!(fetch.provider.as_deref(), Some("crawl4ai"));
+        let crawl4ai = fetch.crawl4ai.expect("crawl4ai section");
+        assert_eq!(crawl4ai.base_url.as_deref(), Some("http://crawl:11235"));
+        assert_eq!(crawl4ai.api_key.as_deref(), Some("${CRAWL4AI_TOKEN}"));
+        assert_eq!(crawl4ai.filter.as_deref(), Some("bm25"));
+        assert_eq!(crawl4ai.query.as_deref(), Some("价格 参数"));
     }
 
     /// 未配置 `webSearch` 时 getter 返回默认值（全部走环境变量/内置默认）。
@@ -2051,6 +2109,7 @@ mod tests {
             Settings::default(),
         );
         assert_eq!(manager.get_web_search_config(), WebSearchConfig::default());
+        assert_eq!(manager.get_web_fetch_config(), WebFetchConfig::default());
     }
 
     #[test]

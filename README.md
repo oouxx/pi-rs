@@ -127,23 +127,62 @@ TUI 里工具块按 agent/模式渲染（agent 名 + 任务、tool call 列表�
 usage 统计），`Ctrl+O` 展开；运行中会跟着子 agent 的每条消息实时刷新，`Ctrl+C`
 会立刻杀掉子进程。
 
-`web_search` 的搜索/抓取后端在同一个 settings.json 里配置：
+`web_search` 与 `web_fetch` 的后端**分开配置**（两段各自选 provider，互不影响）：
 
 ```json
 {
   "extensionsEnabled": { "web_search": true },
   "webSearch": {
-    "provider": "auto",
+    "provider": "searxng",
+    "searxng": { "baseUrl": "http://localhost:8080", "language": "zh-CN" },
     "deepseek": { "baseUrl": "https://api.deepseek.com", "apiKey": "${DEEPSEEK_API_KEY}" },
     "ollama": { "host": "http://localhost:11434" }
+  },
+  "webFetch": {
+    "provider": "crawl4ai",
+    "crawl4ai": {
+      "baseUrl": "http://localhost:11235",
+      "apiKey": "${CRAWL4AI_TOKEN}",
+      "filter": "fit"
+    }
   }
 }
 ```
 
-`provider` 取 `auto`（默认：有 DeepSeek 凭据就用 DeepSeek，否则用本地 Ollama）/ `deepseek` /
-`ollama`。每一档都是「settings → 环境变量（`PI_WEB_SEARCH_PROVIDER`、`DEEPSEEK_API_KEY`、
-`DEEPSEEK_BASE_URL`、`OLLAMA_HOST`/`OLLAMA_BASE_URL`）→ 内置默认」；`apiKey` 支持 `${ENV}`
-模板，`/login deepseek` 存的凭据也会被自动使用。
+| 工具 | `provider` 取值 | `auto` 的判定顺序 |
+| ---- | --------------- | ----------------- |
+| `web_search`（`webSearch`） | `auto`（默认）/ `searxng` / `deepseek` / `ollama` | 配了 SearXNG 实例 → SearXNG；否则有 DeepSeek 凭据 → DeepSeek；否则 Ollama |
+| `web_fetch`（`webFetch`） | `auto`（默认）/ `crawl4ai` / `deepseek` / `ollama` | 配了 Crawl4AI 实例 → Crawl4AI；否则沿用搜索后端自带的 Fetch API；搜索是 SearXNG 时用 DeepSeek 凭据抓取；什么都没有才返回可执行提示 |
+
+每一档的优先级都是「settings → 环境变量 → 内置默认」。环境变量：`PI_WEB_SEARCH_PROVIDER`、
+`SEARXNG_BASE_URL`/`SEARXNG_URL`、`SEARXNG_API_KEY`、`DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL`、
+`OLLAMA_HOST`/`OLLAMA_BASE_URL`、`PI_WEB_FETCH_PROVIDER`、`CRAWL4AI_BASE_URL`、`CRAWL4AI_TOKEN`
+（也认 `CRAWL4AI_API_KEY`）。`apiKey` 支持 `${ENV}` 模板，`/login deepseek` 存的凭据也会被自动使用。
+
+用自建 SearXNG 时，实例的 `settings.yml` 必须在 `search.formats` 里启用 `json`（默认只有
+`html`），否则 `/search?format=json` 会返回 403：
+
+```yaml
+search:
+  formats:
+    - html
+    - json
+```
+
+`webSearch.searxng` 还支持 `categories`（逗号分隔，如 `general,it`）与 `safeSearch`（0/1/2）。
+
+`webFetch.crawl4ai` 支持两个端点（`endpoint`）：
+
+| `endpoint` | 请求 | 拿到什么 |
+| --- | --- | --- |
+| `md`（默认） | `POST {baseUrl}/md`，body `{url, f[, q]}` | 只有正文 Markdown；`filter` 对应 `f` 档位（`fit` 正文 / `raw` 整页 DOM / `bm25` 按关键词截取，需配 `query`，如 `"价格 参数"` / `llm` 需实例配好 LLM key）。`Links found: 0` |
+| `crawl` | `POST {baseUrl}/crawl`，body `{urls: [url]}` | Crawl4AI 完整 JSON：正文 Markdown + `metadata.title` + `links`（internal/external），因此 `Title` 与 `Links found` 都是真实值；不做内容过滤（`filter`/`query` 仅 `md` 生效） |
+
+两者都返回 JSON，pi-rs 侧的 `web_fetch` 输出格式不变（`Title/Content/Links found` + `details`）。
+
+`webSearch.provider` 是 `deepseek` / `ollama` 时**不用写 `webFetch` 段**：`web_fetch` 自动走它们
+自带的 `/fetch` 端点；搜索用 SearXNG 时只要有 DeepSeek 凭据（`/login deepseek` 或
+`DEEPSEEK_API_KEY`）也会自动用 DeepSeek 抓取。
 
 ## 子命令
 

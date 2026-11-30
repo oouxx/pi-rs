@@ -529,7 +529,7 @@ behind the `js-runtime` feature and have no TS counterpart as Rust APIs
 | 行为场景 | TS 版本行为 | Rust 版本行为 | 是否一致 | 差异原因（如有） |
 | -------- | ----------- | ------------- | -------- | ---------------- |
 | 内置扩展开关 | 按 `extensions` 资源列表 + 路径模式启停 | `extensionsEnabled: {"<id>": bool}`，缺失=关闭（opt-in） | 否（有界子集） | DEVIATIONS.md #24 |
-| `webSearch` 配置 | 无（TS 只调本地 Ollama） | `Settings.web_search`（camelCase `webSearch`：`provider` / `deepseek.{baseUrl,apiKey}` / `ollama.host`），全局/项目按外层键浅合并；`SettingsManager::get_web_search_config()` | 否（新增） | pi-extensions/DEVIATIONS.md「web_search 扩展」 |
+| `webSearch` / `webFetch` 配置 | 无（TS 只调本地 Ollama） | `Settings.web_search`（camelCase `webSearch`：`provider` / `deepseek.{baseUrl,apiKey}` / `searxng.{baseUrl,apiKey,language,categories,safeSearch}` / `ollama.host`）与独立的 `Settings.web_fetch`（`webFetch`：`provider` / `crawl4ai.{baseUrl,apiKey,endpoint,filter,query}`），全局/项目按外层键浅合并；`get_web_search_config()` / `get_web_fetch_config()`，分别喂给 `web_search` 与 `web_fetch` 工具 | 否（新增） | pi-extensions/DEVIATIONS.md「web_search 扩展」 |
 | `webSearch.deepseek.apiKey` 解析 | — | 显式值（支持 `${ENV}` / `!cmd`，经 `resolve_config_value`）优先，其次 `ModelRegistry::get_api_key_for_provider("deepseek")`（auth.json → models.json/注册 provider → 环境变量），再交给扩展合并环境变量 | 否（新增） | 同上；`/login deepseek` 存的凭据可直接用于搜索 |
 | `--no-extensions` | 只关自动发现 | 总开关，`None` registry | 是 | DEVIATIONS.md #24 |
 

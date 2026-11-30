@@ -18,11 +18,12 @@ use tokio::net::TcpListener;
 // Mock Ollama HTTP 服务
 // ============================================================================
 
-/// 一个路径对应的响应规格（状态码 + body + 可选响应延迟）。
+/// 一个路径对应的响应规格（状态码 + body + Content-Type + 可选响应延迟）。
 #[derive(Clone)]
 struct MockResponse {
     status: u16,
     body: String,
+    content_type: String,
     delay: Option<Duration>,
 }
 
@@ -43,26 +44,36 @@ impl MockOllama {
         }
     }
 
-    /// 配置某路径的响应（status + body）。
+    /// 配置某路径的响应（status + body，Content-Type 固定 JSON）。
     fn respond(&self, path: &str, status: u16, body: &str) {
-        self.responses.lock().unwrap().insert(
-            path.to_string(),
-            MockResponse {
-                status,
-                body: body.to_string(),
-                delay: None,
-            },
-        );
+        self.respond_typed(path, status, "application/json", body, None);
+    }
+
+    /// 配置某路径的 HTML 响应（SearXNG 的 403 / 非 JSON 响应就是 HTML）。
+    fn respond_html(&self, path: &str, status: u16, body: &str) {
+        self.respond_typed(path, status, "text/html; charset=utf-8", body, None);
     }
 
     /// 配置某路径的延迟响应（用于超时测试）。
     fn respond_with_delay(&self, path: &str, status: u16, body: &str, delay: Duration) {
+        self.respond_typed(path, status, "application/json", body, Some(delay));
+    }
+
+    fn respond_typed(
+        &self,
+        path: &str,
+        status: u16,
+        content_type: &str,
+        body: &str,
+        delay: Option<Duration>,
+    ) {
         self.responses.lock().unwrap().insert(
             path.to_string(),
             MockResponse {
                 status,
                 body: body.to_string(),
-                delay: Some(delay),
+                content_type: content_type.to_string(),
+                delay,
             },
         );
     }
@@ -83,27 +94,37 @@ impl MockOllama {
                 let requests = Arc::clone(&requests);
                 let authorizations = Arc::clone(&authorizations);
                 tokio::spawn(async move {
-                    let Some((path, headers, body)) = read_http_request(&mut socket).await else {
+                    let Some((target, headers, body)) = read_http_request(&mut socket).await else {
                         return;
                     };
                     requests
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .push((path.clone(), body));
+                        .push((target.clone(), body));
                     authorizations
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(header_value(&headers, "authorization"));
-                    let spec = responses
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&path)
-                        .cloned()
-                        .unwrap_or_else(|| MockResponse {
-                            status: 404,
-                            body: "{\"error\":\"Not Found\"}".into(),
-                            delay: None,
-                        });
+                    // 先按完整目标匹配，再回落到去掉查询串的路径（SearXNG 的
+                    // `/search?…` 用后者配置响应）
+                    let path = target
+                        .split('?')
+                        .next()
+                        .unwrap_or(target.as_str())
+                        .to_string();
+                    let matched = {
+                        let guard = responses.lock().unwrap_or_else(|p| p.into_inner());
+                        guard
+                            .get(&target)
+                            .cloned()
+                            .or_else(|| guard.get(&path).cloned())
+                    };
+                    let spec = matched.unwrap_or_else(|| MockResponse {
+                        status: 404,
+                        body: "{\"error\":\"Not Found\"}".into(),
+                        content_type: "application/json".into(),
+                        delay: None,
+                    });
                     if let Some(delay) = spec.delay {
                         tokio::time::sleep(delay).await;
                     }
@@ -115,9 +136,10 @@ impl MockOllama {
                         _ => "Mock",
                     };
                     let header = format!(
-                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         spec.status,
                         reason,
+                        spec.content_type,
                         spec.body.len()
                     );
                     let _ = socket.write_all(header.as_bytes()).await;
@@ -129,7 +151,7 @@ impl MockOllama {
         format!("http://{addr}")
     }
 
-    /// 取第 `i` 个请求的 path + body。
+    /// 取第 `i` 个请求的请求目标（path + 查询串）与 body。
     fn request(&self, i: usize) -> (String, String) {
         self.requests.lock().unwrap_or_else(|p| p.into_inner())[i].clone()
     }
@@ -549,6 +571,7 @@ fn sources(
         deepseek_api_key: deepseek_api_key.map(str::to_string),
         deepseek_base_url: deepseek_base_url.map(str::to_string),
         ollama_host: ollama_host.map(str::to_string),
+        ..Default::default()
     }
 }
 
@@ -948,6 +971,7 @@ fn test_config_provider_ollama_uses_configured_host() {
         ollama: Some(OllamaConfig {
             host: Some("http://ollama.lan:11434/".into()),
         }),
+        searxng: None,
     };
     let backend = BackendSources::from_config(&config).resolve();
     assert_eq!(
@@ -959,7 +983,7 @@ fn test_config_provider_ollama_uses_configured_host() {
 #[test]
 fn test_config_unknown_provider_reports_config_key() {
     let config = WebSearchConfig {
-        provider: Some("searx".into()),
+        provider: Some("bing".into()),
         ..Default::default()
     };
     let err = BackendSources::from_config(&config)
@@ -967,7 +991,7 @@ fn test_config_unknown_provider_reports_config_key() {
         .endpoint("web_search")
         .unwrap_err();
     // 提示里带上配置项名，用户才知道改哪里
-    assert!(err.contains("'searx'"), "unexpected: {err}");
+    assert!(err.contains("'bing'"), "unexpected: {err}");
     assert!(err.contains("webSearch.provider"), "unexpected: {err}");
 }
 
@@ -992,6 +1016,7 @@ async fn test_from_config_routes_requests_to_configured_ollama() {
         ollama: Some(OllamaConfig {
             host: Some(host.clone()),
         }),
+        searxng: None,
     });
 
     let output = call(&ext, "web_search", json!({"query": "x"})).await;
@@ -1015,10 +1040,1009 @@ async fn test_from_config_routes_requests_to_configured_deepseek() {
             api_key: Some("sk-config".into()),
         }),
         ollama: None,
+        searxng: None,
     });
 
     let output = call(&ext, "web_search", json!({"query": "x"})).await;
     assert!(!output.is_error, "{output:?}");
     assert_eq!(mock.request(0).0, "/v1/tools/search");
     assert_eq!(mock.authorization(0).as_deref(), Some("Bearer sk-config"));
+}
+
+// ============================================================================
+// SearXNG 后端
+// ============================================================================
+
+/// 构造指向 mock 服务的 SearXNG 扩展（无 apiKey）。
+async fn searxng_ext(mock: &MockOllama) -> WebSearchExtension {
+    let host = mock.serve().await;
+    WebSearchExtension::new().with_searxng(&host)
+}
+
+/// 显式构造只带 SearXNG 配置的后端来源。
+fn searxng_sources(provider: Option<&str>, sources: SearxngSources) -> BackendSources {
+    BackendSources {
+        provider: provider.map(str::to_string),
+        searxng: sources,
+        ..Default::default()
+    }
+}
+
+/// 从 mock 记录的请求目标里解析查询参数（够用的 percent-decode）。
+fn query_params(target: &str) -> HashMap<String, String> {
+    target
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.to_string(), percent_decode(value)))
+        .collect()
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[test]
+fn test_backend_auto_prefers_configured_searxng_over_deepseek_key() {
+    // 实例地址是显式配置，比"碰巧存在"的 DeepSeek 凭据更能表达意图
+    let backend = BackendSources {
+        deepseek_api_key: Some("sk-key".into()),
+        searxng: SearxngSources {
+            base_url: Some(" http://searx.lan:8080/ ".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .resolve();
+    assert_eq!(backend.label(), "SearXNG");
+    assert_eq!(backend.location(), "http://searx.lan:8080");
+    assert_eq!(
+        backend.endpoint("web_search").unwrap(),
+        "http://searx.lan:8080/search"
+    );
+    // SearXNG 只有搜索 API：抓取端点必须解析失败
+    assert!(backend.endpoint("web_fetch").is_err());
+}
+
+#[test]
+fn test_backend_explicit_searxng_requires_instance_url() {
+    let backend = searxng_sources(Some("searxng"), SearxngSources::default()).resolve();
+    let err = backend.endpoint("web_search").unwrap_err();
+    assert!(
+        err.contains("webSearch.searxng.baseUrl"),
+        "unexpected: {err}"
+    );
+    assert!(err.contains("SEARXNG_BASE_URL"), "unexpected: {err}");
+}
+
+#[test]
+fn test_backend_searxng_base_url_normalization() {
+    for base in [
+        "http://localhost:8080",
+        "http://localhost:8080/",
+        "http://localhost:8080/search",
+        "http://localhost:8080/search/",
+    ] {
+        let backend = searxng_sources(
+            None,
+            SearxngSources {
+                base_url: Some(base.to_string()),
+                ..Default::default()
+            },
+        )
+        .resolve();
+        assert_eq!(
+            backend.endpoint("web_search").unwrap(),
+            "http://localhost:8080/search",
+            "base_url {base} must normalize"
+        );
+    }
+
+    // 缺 scheme 时不猜协议，直接给出可执行错误
+    let backend = searxng_sources(
+        Some("searxng"),
+        SearxngSources {
+            base_url: Some("localhost:8080".into()),
+            ..Default::default()
+        },
+    )
+    .resolve();
+    let err = backend.endpoint("web_search").unwrap_err();
+    assert!(
+        err.contains("must be an http(s) URL") && err.contains("localhost:8080"),
+        "unexpected: {err}"
+    );
+}
+
+#[test]
+fn test_backend_searxng_rejects_invalid_safe_search() {
+    let backend = searxng_sources(
+        Some("searxng"),
+        SearxngSources {
+            base_url: Some("http://searx:8080".into()),
+            safe_search: Some(3),
+            ..Default::default()
+        },
+    )
+    .resolve();
+    let err = backend.endpoint("web_search").unwrap_err();
+    assert!(
+        err.contains("safeSearch must be 0, 1, or 2"),
+        "unexpected: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_searxng_search_sends_format_json_and_search_options() {
+    let mock = MockOllama::new();
+    mock.respond(
+        "/search",
+        200,
+        r#"{"query":"rust","results":[
+            {"title":"Rust","url":"https://rust-lang.org","content":"Systems language",
+             "engine":"google","score":1.5},
+            {"title":"Pi","url":"https://pi.dev","content":"Agent","category":"general"}
+        ]}"#,
+    );
+    let host = mock.serve().await;
+    let ext = WebSearchExtension::from_config(&WebSearchConfig {
+        provider: Some("searxng".into()),
+        searxng: Some(SearxngConfig {
+            base_url: Some(host),
+            api_key: None,
+            language: Some("zh-CN".into()),
+            categories: Some("general,it".into()),
+            safe_search: Some(1),
+        }),
+        deepseek: None,
+        ollama: None,
+    });
+
+    let output = call(
+        &ext,
+        "web_search",
+        json!({"query": "  搜索 rust  ", "max_results": 2}),
+    )
+    .await;
+    assert!(!output.is_error, "{output:?}");
+    // 输出契约与另外两个后端一致
+    assert_eq!(
+        output.content[0]["text"].as_str().unwrap(),
+        "1. Rust\n   URL: https://rust-lang.org\n   Systems language\n\n2. Pi\n   URL: https://pi.dev\n   Agent"
+    );
+
+    let (target, _body) = mock.request(0);
+    let params = query_params(&target);
+    assert_eq!(params.get("q").map(String::as_str), Some("搜索 rust"));
+    assert_eq!(params.get("format").map(String::as_str), Some("json"));
+    assert_eq!(params.get("pageno").map(String::as_str), Some("1"));
+    assert_eq!(params.get("language").map(String::as_str), Some("zh-CN"));
+    assert_eq!(
+        params.get("categories").map(String::as_str),
+        Some("general,it")
+    );
+    assert_eq!(params.get("safesearch").map(String::as_str), Some("1"));
+    // 没配 apiKey 就不发鉴权头
+    assert_eq!(mock.authorization(0), None);
+
+    // details 保留 SearXNG 原始字段
+    let results = output.details.as_ref().expect("details")["results"]
+        .as_array()
+        .expect("results array");
+    assert_eq!(results[0]["engine"], "google");
+    assert_eq!(results[0]["score"], 1.5);
+}
+
+#[tokio::test]
+async fn test_searxng_search_omits_unset_options() {
+    let mock = MockOllama::new();
+    mock.respond("/search", 200, r#"{"results":[]}"#);
+    let ext = searxng_ext(&mock).await;
+
+    let output = call(&ext, "web_search", json!({"query": "x"})).await;
+    assert_eq!(
+        output.content[0]["text"].as_str().unwrap(),
+        "No results found."
+    );
+
+    // 未配置 language/categories/safeSearch 时用实例默认值
+    let params = query_params(&mock.request(0).0);
+    assert!(!params.contains_key("language"));
+    assert!(!params.contains_key("categories"));
+    assert!(!params.contains_key("safesearch"));
+}
+
+#[tokio::test]
+async fn test_searxng_search_truncates_to_max_results() {
+    // SearXNG 没有条数参数：max_results 只能由客户端截断
+    let mock = MockOllama::new();
+    mock.respond(
+        "/search",
+        200,
+        r#"{"results":[
+            {"title":"A","url":"https://a.test","content":"a"},
+            {"title":"B","url":"https://b.test","content":"b"},
+            {"title":"C","url":"https://c.test","content":"c"}
+        ]}"#,
+    );
+    let ext = searxng_ext(&mock).await;
+
+    let output = call(&ext, "web_search", json!({"query": "x", "max_results": 2})).await;
+    assert!(!output.is_error, "{output:?}");
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(text.contains("2. B"), "unexpected: {text}");
+    assert!(!text.contains("3. C"), "unexpected: {text}");
+    let results = output.details.as_ref().expect("details")["results"]
+        .as_array()
+        .expect("results array");
+    assert_eq!(results.len(), 2);
+}
+
+#[tokio::test]
+async fn test_searxng_search_caps_result_count_at_50() {
+    let mock = MockOllama::new();
+    let results: Vec<Value> = (0..60)
+        .map(|i| json!({"title": format!("R{i}"), "url": format!("https://x.test/{i}")}))
+        .collect();
+    mock.respond("/search", 200, &json!({"results": results}).to_string());
+    let ext = searxng_ext(&mock).await;
+
+    let output = call(
+        &ext,
+        "web_search",
+        json!({"query": "x", "max_results": 999}),
+    )
+    .await;
+    let results = output.details.as_ref().expect("details")["results"]
+        .as_array()
+        .expect("results array");
+    assert_eq!(results.len(), 50);
+}
+
+#[tokio::test]
+async fn test_searxng_search_sends_bearer_token_when_api_key_configured() {
+    let mock = MockOllama::new();
+    mock.respond("/search", 200, r#"{"results":[]}"#);
+    let host = mock.serve().await;
+    let ext = WebSearchExtension::from_config(&WebSearchConfig {
+        provider: Some("searxng".into()),
+        searxng: Some(SearxngConfig {
+            base_url: Some(host),
+            api_key: Some("proxy-token".into()),
+            ..Default::default()
+        }),
+        deepseek: None,
+        ollama: None,
+    });
+
+    let _ = call(&ext, "web_search", json!({"query": "x"})).await;
+    assert_eq!(mock.authorization(0).as_deref(), Some("Bearer proxy-token"));
+}
+
+#[tokio::test]
+async fn test_searxng_blank_query_is_rejected_without_request() {
+    let mock = MockOllama::new();
+    mock.respond("/search", 200, r#"{"results":[]}"#);
+    let ext = searxng_ext(&mock).await;
+
+    let output = call(&ext, "web_search", json!({"query": "   "})).await;
+    assert!(output.is_error);
+    assert!(
+        output.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("must not be blank"),
+        "{output:?}"
+    );
+    assert_eq!(mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn test_searxng_403_hint_points_at_search_formats() {
+    // 默认配置的实例没开 json 格式，这是最常见的 403 来源
+    let mock = MockOllama::new();
+    mock.respond_html("/search", 403, "<html><body>Forbidden</body></html>");
+    let ext = searxng_ext(&mock).await;
+
+    let output = call(&ext, "web_search", json!({"query": "x"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("search.formats") && text.contains("json"),
+        "unexpected: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_searxng_status_hints() {
+    let cases = [
+        (404, "instance root"),
+        (429, "limiter"),
+        (500, "server error"),
+        (503, "server error"),
+    ];
+    for (status, expected) in cases {
+        let mock = MockOllama::new();
+        mock.respond("/search", status, "");
+        let ext = searxng_ext(&mock).await;
+        let output = call(&ext, "web_search", json!({"query": "x"})).await;
+        assert!(output.is_error, "status {status} must be an error");
+        let text = output.content[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(expected),
+            "status {status}: expected '{expected}' in '{text}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_searxng_non_json_200_response_reports_format_hint() {
+    // 200 但不是 JSON：通常是被代理/登陆页接了，提示仍指向 search.formats
+    let mock = MockOllama::new();
+    mock.respond_html("/search", 200, "<html><body>Search</body></html>");
+    let ext = searxng_ext(&mock).await;
+
+    let output = call(&ext, "web_search", json!({"query": "x"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Failed to parse web_search response") && text.contains("search.formats"),
+        "unexpected: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_searxng_unauthorized_message() {
+    let mock = MockOllama::new();
+    mock.respond("/search", 401, "");
+    let ext = searxng_ext(&mock).await;
+
+    let output = call(&ext, "web_search", json!({"query": "x"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Unauthorized.") && text.contains("webSearch.searxng.apiKey"),
+        "unexpected: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_searxng_connection_refused_message() {
+    let ext = WebSearchExtension::new().with_searxng("http://127.0.0.1:1");
+    let output = call(&ext, "web_search", json!({"query": "x"})).await;
+    assert!(output.is_error);
+    assert_eq!(
+        output.content[0]["text"].as_str().unwrap(),
+        "Could not connect to SearXNG at http://127.0.0.1:1. Make sure the instance is running and reachable (check webSearch.searxng.baseUrl / SEARXNG_BASE_URL)."
+    );
+}
+
+// ============================================================================
+// web_fetch：Crawl4AI 实例（POST {baseUrl}/md）
+// ============================================================================
+
+/// 构造只配了 Crawl4AI 抓取后端的扩展（搜索用默认 `webSearch`）。
+fn crawl4ai_ext(base_url: &str, config: Crawl4aiConfig) -> WebSearchExtension {
+    WebSearchExtension::from_configs(
+        &WebSearchConfig::default(),
+        &WebFetchConfig {
+            provider: Some("crawl4ai".into()),
+            crawl4ai: Some(Crawl4aiConfig {
+                base_url: Some(base_url.to_string()),
+                ..config
+            }),
+        },
+    )
+}
+
+/// 只解析抓取后端的配置（不建扩展，方便断言非法配置的报错）。
+fn resolve_fetch(search: &WebSearchConfig, fetch: &WebFetchConfig) -> FetchTarget {
+    let sources = BackendSources::from_config(search);
+    let backend = sources.resolve();
+    sources.resolve_fetch(&FetchSources::from_config(fetch), &backend)
+}
+
+#[tokio::test]
+async fn test_crawl4ai_fetch_posts_url_and_filter_with_bearer_token() {
+    let mock = MockOllama::new();
+    mock.respond(
+        "/md",
+        200,
+        r##"{"url":"https://example.com/a","filter":"fit","query":null,"cache":"0",
+            "markdown":"# Example\n\nBody text.","success":true}"##,
+    );
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(
+        &host,
+        Crawl4aiConfig {
+            api_key: Some("crawl-token".into()),
+            ..Default::default()
+        },
+    );
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com/a"})).await;
+    assert!(!output.is_error, "{output:?}");
+    // 标题取自正文第一行 H1；Crawl4AI 不返回链接列表
+    assert_eq!(
+        output.content[0]["text"].as_str().unwrap(),
+        "Title: Example\n\nContent:\n# Example\n\nBody text.\n\nLinks found: 0"
+    );
+    let details = output.details.as_ref().expect("details");
+    assert_eq!(details["title"], "Example");
+    assert_eq!(details["content"], "# Example\n\nBody text.");
+    assert_eq!(details["links"], json!([]));
+
+    assert_eq!(mock.request(0).0, "/md");
+    let req: Value = serde_json::from_str(&mock.request(0).1).expect("json body");
+    assert_eq!(req["url"], "https://example.com/a");
+    assert_eq!(req["f"], "fit");
+    // 非 bm25 档不带 q
+    assert!(req.get("q").is_none(), "{req}");
+    assert_eq!(mock.authorization(0).as_deref(), Some("Bearer crawl-token"));
+}
+
+#[tokio::test]
+async fn test_crawl4ai_fetch_bm25_sends_query_and_prefers_response_title() {
+    let mock = MockOllama::new();
+    mock.respond(
+        "/md",
+        200,
+        r#"{"title":"商品页","markdown":"价格 1999 元\n参数 ...","success":true}"#,
+    );
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(
+        &host,
+        Crawl4aiConfig {
+            filter: Some("BM25".into()),
+            query: Some("价格 参数".into()),
+            ..Default::default()
+        },
+    );
+
+    let output = call(
+        &ext,
+        "web_fetch",
+        json!({"url": "https://shop.example/item"}),
+    )
+    .await;
+    assert!(!output.is_error, "{output:?}");
+    assert_eq!(
+        output.content[0]["text"].as_str().unwrap(),
+        "Title: 商品页\n\nContent:\n价格 1999 元\n参数 ...\n\nLinks found: 0"
+    );
+
+    let req: Value = serde_json::from_str(&mock.request(0).1).expect("json body");
+    assert_eq!(req["f"], "bm25");
+    assert_eq!(req["q"], "价格 参数");
+}
+
+#[test]
+fn test_crawl4ai_config_rejects_bm25_without_query() {
+    // bm25 靠关键词截取：缺 query 时直接报错，不发一个注定无意义的请求
+    let target = resolve_fetch(
+        &WebSearchConfig::default(),
+        &WebFetchConfig {
+            provider: Some("crawl4ai".into()),
+            crawl4ai: Some(Crawl4aiConfig {
+                base_url: Some("http://crawl.local:11235".into()),
+                filter: Some("bm25".into()),
+                ..Default::default()
+            }),
+        },
+    );
+    let FetchTarget::Invalid { message } = target else {
+        panic!("expected invalid crawl4ai config");
+    };
+    assert!(
+        message.contains("webFetch.crawl4ai.query"),
+        "unexpected: {message}"
+    );
+}
+
+#[test]
+fn test_crawl4ai_config_rejects_unknown_filter() {
+    let target = resolve_fetch(
+        &WebSearchConfig::default(),
+        &WebFetchConfig {
+            provider: Some("crawl4ai".into()),
+            crawl4ai: Some(Crawl4aiConfig {
+                base_url: Some("http://crawl.local:11235".into()),
+                filter: Some("smart".into()),
+                ..Default::default()
+            }),
+        },
+    );
+    let FetchTarget::Invalid { message } = target else {
+        panic!("expected invalid crawl4ai config");
+    };
+    assert!(
+        message.contains("'fit', 'raw', 'bm25', 'llm'") && message.contains("'smart'"),
+        "unexpected: {message}"
+    );
+}
+
+#[test]
+fn test_crawl4ai_config_requires_http_base_url() {
+    let target = resolve_fetch(
+        &WebSearchConfig::default(),
+        &WebFetchConfig {
+            crawl4ai: Some(Crawl4aiConfig {
+                base_url: Some("crawl.local:11235".into()),
+                ..Default::default()
+            }),
+            provider: None,
+        },
+    );
+    let FetchTarget::Invalid { message } = target else {
+        panic!("expected invalid crawl4ai config");
+    };
+    assert!(
+        message.contains("must be an http(s) URL"),
+        "unexpected: {message}"
+    );
+}
+
+#[test]
+fn test_fetch_provider_selects_backend_independently() {
+    // 显式构造来源，避免进程环境里的 DEEPSEEK_API_KEY 影响判定
+    let sources = BackendSources {
+        provider: Some("searxng".into()),
+        searxng: SearxngSources {
+            base_url: Some("http://searx:8080".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let search = sources.resolve();
+    let resolve =
+        |fetch: &WebFetchConfig| sources.resolve_fetch(&FetchSources::from_config(fetch), &search);
+
+    // 搜索走 SearXNG + 抓取走 Crawl4AI：两边互不影响
+    let target = resolve(&WebFetchConfig {
+        provider: Some("crawl4ai".into()),
+        crawl4ai: Some(Crawl4aiConfig {
+            base_url: Some("http://crawl:11235".into()),
+            ..Default::default()
+        }),
+    });
+    let FetchTarget::Crawl4ai(service) = target else {
+        panic!("expected crawl4ai target");
+    };
+    assert_eq!(service.url(), "http://crawl:11235/md");
+    assert_eq!(service.filter, Crawl4aiFilter::Fit);
+
+    // 显式指定 ollama 时，即使搜索后端是 SearXNG 也能抓取
+    let target = resolve(&WebFetchConfig {
+        provider: Some("ollama".into()),
+        crawl4ai: None,
+    });
+    let FetchTarget::Api(backend) = target else {
+        panic!("expected ollama api target");
+    };
+    assert_eq!(backend.label(), "Ollama");
+    assert_eq!(
+        backend.endpoint("web_fetch").unwrap(),
+        "http://localhost:11434/api/experimental/web_fetch"
+    );
+
+    // `auto` + SearXNG + 什么都没配 → 明确的"没有抓取后端"
+    let target = resolve(&WebFetchConfig::default());
+    let FetchTarget::Invalid { message } = target else {
+        panic!("expected invalid fetch target");
+    };
+    assert!(
+        message.contains("no backend available")
+            && message.contains("webFetch.provider")
+            && message.contains("DeepSeek credentials"),
+        "unexpected: {message}"
+    );
+}
+
+#[test]
+fn test_fetch_auto_falls_back_to_deepseek_credentials() {
+    // 搜索走 SearXNG、没写 webFetch，但有 DeepSeek 凭据 → web_fetch 自动用它
+    let sources = BackendSources {
+        provider: Some("searxng".into()),
+        searxng: SearxngSources {
+            base_url: Some("http://searx:8080".into()),
+            ..Default::default()
+        },
+        deepseek_api_key: Some("sk-key".into()),
+        deepseek_base_url: Some("https://gw.example.com".into()),
+        ..Default::default()
+    };
+    let search = sources.resolve();
+    assert_eq!(search.label(), "SearXNG", "搜索仍走 SearXNG");
+
+    let target = sources.resolve_fetch(
+        &FetchSources::from_config(&WebFetchConfig::default()),
+        &search,
+    );
+    let FetchTarget::Api(backend) = target else {
+        panic!("expected deepseek api target");
+    };
+    assert_eq!(backend.label(), "DeepSeek");
+    assert_eq!(
+        backend.endpoint("web_fetch").unwrap(),
+        "https://gw.example.com/v1/tools/fetch"
+    );
+}
+
+#[test]
+fn test_fetch_provider_unknown_value_lists_valid_options() {
+    let target = resolve_fetch(
+        &WebSearchConfig::default(),
+        &WebFetchConfig {
+            provider: Some("firecrawl".into()),
+            crawl4ai: None,
+        },
+    );
+    let FetchTarget::Invalid { message } = target else {
+        panic!("expected invalid fetch target");
+    };
+    assert!(
+        message.contains("Unknown web fetch provider 'firecrawl'")
+            && message.contains("'crawl4ai'"),
+        "unexpected: {message}"
+    );
+}
+
+#[test]
+fn test_fetch_provider_crawl4ai_requires_instance_url() {
+    let target = resolve_fetch(
+        &WebSearchConfig::default(),
+        &WebFetchConfig {
+            provider: Some("crawl4ai".into()),
+            crawl4ai: None,
+        },
+    );
+    let FetchTarget::Invalid { message } = target else {
+        panic!("expected invalid fetch target");
+    };
+    assert!(
+        message.contains("webFetch.crawl4ai.baseUrl") && message.contains("CRAWL4AI_BASE_URL"),
+        "unexpected: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_crawl4ai_base_url_accepts_endpoint_suffix() {
+    let mock = MockOllama::new();
+    mock.respond("/md", 200, r#"{"markdown":"ok","success":true}"#);
+    let host = mock.serve().await;
+    // 直接粘贴 `.../md` 端点也要能识别
+    let ext = crawl4ai_ext(
+        &format!("{host}/md/"),
+        Crawl4aiConfig {
+            filter: Some("raw".into()),
+            ..Default::default()
+        },
+    );
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(!output.is_error, "{output:?}");
+    assert_eq!(mock.request(0).0, "/md");
+}
+
+#[tokio::test]
+async fn test_crawl4ai_fetch_accepts_plain_markdown_response() {
+    let mock = MockOllama::new();
+    mock.respond_typed("/md", 200, "text/markdown", "# 标题\n\n正文", None);
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(&host, Crawl4aiConfig::default());
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(!output.is_error, "{output:?}");
+    assert_eq!(
+        output.content[0]["text"].as_str().unwrap(),
+        "Title: 标题\n\nContent:\n# 标题\n\n正文\n\nLinks found: 0"
+    );
+}
+
+#[test]
+fn test_markdown_title_skips_navigation_and_cleans_anchor_links() {
+    // Crawl4AI 的 fit 输出常在 H1 前先给一段导航文本，标题要能往后找到
+    let content =
+        "Contents Menu Expand Light mode\n\n# Search API[¶](https://x.test#search-api)\n\nBody.";
+    assert_eq!(
+        markdown_title(content).as_deref(),
+        Some("Search API"),
+        "H1 前的导航文本不该被当成标题"
+    );
+    assert_eq!(markdown_title("no heading here"), None);
+}
+
+#[tokio::test]
+async fn test_crawl4ai_fetch_reports_service_failure() {
+    // `success: false` 时转发实例给的错误信息，而不是返回一段空正文
+    let mock = MockOllama::new();
+    mock.respond(
+        "/md",
+        200,
+        r#"{"success":false,"error":"unsupported content type","markdown":""}"#,
+    );
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(&host, Crawl4aiConfig::default());
+
+    let output = call(
+        &ext,
+        "web_fetch",
+        json!({"url": "https://example.com/x.pdf"}),
+    )
+    .await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("failed") && text.contains("unsupported content type"),
+        "unexpected: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_crawl4ai_fetch_401_points_at_token_config() {
+    let mock = MockOllama::new();
+    mock.respond("/md", 401, r#"{"detail":"Authentication required"}"#);
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(&host, Crawl4aiConfig::default());
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("webFetch.crawl4ai.apiKey") && text.contains("CRAWL4AI_TOKEN"),
+        "unexpected: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_crawl4ai_fetch_422_points_at_filter_config() {
+    let mock = MockOllama::new();
+    mock.respond(
+        "/md",
+        422,
+        r#"{"detail":[{"type":"enum","loc":["body","f"],"msg":"Input should be 'raw', 'fit', 'bm25' or 'llm'"}]}"#,
+    );
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(&host, Crawl4aiConfig::default());
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("webFetch.crawl4ai.filter") && text.contains("HTTP 422"),
+        "unexpected: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_crawl4ai_fetch_connection_refused_message() {
+    let ext = crawl4ai_ext("http://127.0.0.1:1", Crawl4aiConfig::default());
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Could not connect to the Crawl4AI instance at http://127.0.0.1:1/md"),
+        "unexpected: {text}"
+    );
+}
+
+#[tokio::test]
+async fn test_crawl4ai_crawl_endpoint_returns_title_and_links() {
+    // `/crawl` 的 JSON 里带 metadata.title 与 links：title/links 不再是空值
+    let mock = MockOllama::new();
+    mock.respond(
+        "/crawl",
+        200,
+        r##"{"success":true,"results":[{
+            "success":true,"error_message":"",
+            "markdown":{"fit_markdown":"","raw_markdown":"# Example\n\nBody text."},
+            "metadata":{"title":"Example Domain"},
+            "links":{
+                "internal":[{"href":"https://example.com/a"},{"href":"https://example.com/a"}],
+                "external":[{"href":"https://iana.org/help"},{"href":"/relative"}]
+            }
+        }]}"##,
+    );
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(
+        &host,
+        Crawl4aiConfig {
+            endpoint: Some("crawl".into()),
+            ..Default::default()
+        },
+    );
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(!output.is_error, "{output:?}");
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Title: Example Domain\n\nContent:\n# Example\n\nBody text."),
+        "unexpected: {text}"
+    );
+    // 只保留 http(s)、去重；相对链接与重复项丢弃
+    assert!(
+        text.ends_with("Links found: 2\n  - https://example.com/a\n  - https://iana.org/help"),
+        "unexpected: {text}"
+    );
+    let details = output.details.as_ref().expect("details");
+    assert_eq!(details["title"], "Example Domain");
+    assert_eq!(
+        details["links"],
+        json!(["https://example.com/a", "https://iana.org/help"])
+    );
+
+    // 请求体是 Crawl4AI 的 `{urls: [...]}` 形状
+    assert_eq!(mock.request(0).0, "/crawl");
+    let req: Value = serde_json::from_str(&mock.request(0).1).expect("json body");
+    assert_eq!(req["urls"], json!(["https://example.com"]));
+}
+
+#[tokio::test]
+async fn test_crawl4ai_crawl_endpoint_prefers_fit_markdown() {
+    let mock = MockOllama::new();
+    mock.respond(
+        "/crawl",
+        200,
+        r##"{"success":true,"results":[{
+            "success":true,
+            "markdown":{"fit_markdown":"# Fit\n\nOnly the article.","raw_markdown":"# Raw\n\nNav + article."},
+            "metadata":{"title":"T"},
+            "links":{"internal":[],"external":[]}
+        }]}"##,
+    );
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(
+        &host,
+        Crawl4aiConfig {
+            endpoint: Some("crawl".into()),
+            ..Default::default()
+        },
+    );
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(!output.is_error, "{output:?}");
+    let details = output.details.as_ref().expect("details");
+    // 实例启用 fit 生成时优先用 fit_markdown
+    assert_eq!(details["content"], "# Fit\n\nOnly the article.");
+}
+
+#[tokio::test]
+async fn test_crawl4ai_crawl_endpoint_reports_result_error() {
+    let mock = MockOllama::new();
+    mock.respond(
+        "/crawl",
+        200,
+        r#"{"success":true,"results":[{"success":false,"error_message":"blocked by robots.txt"}]}"#,
+    );
+    let host = mock.serve().await;
+    let ext = crawl4ai_ext(
+        &host,
+        Crawl4aiConfig {
+            endpoint: Some("crawl".into()),
+            ..Default::default()
+        },
+    );
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(text.contains("blocked by robots.txt"), "unexpected: {text}");
+}
+
+#[test]
+fn test_crawl4ai_config_rejects_unknown_endpoint() {
+    let target = resolve_fetch(
+        &WebSearchConfig::default(),
+        &WebFetchConfig {
+            provider: Some("crawl4ai".into()),
+            crawl4ai: Some(Crawl4aiConfig {
+                base_url: Some("http://crawl.local:11235".into()),
+                endpoint: Some("html".into()),
+                ..Default::default()
+            }),
+        },
+    );
+    let FetchTarget::Invalid { message } = target else {
+        panic!("expected invalid crawl4ai config");
+    };
+    assert!(
+        message.contains("'md' or 'crawl'") && message.contains("'html'"),
+        "unexpected: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_searxng_search_plus_crawl4ai_fetch() {
+    // 目标组合：搜索走 SearXNG、抓取走 Crawl4AI（两个后端分开配置）
+    let mock = MockOllama::new();
+    mock.respond(
+        "/search",
+        200,
+        r#"{"results":[
+        {"title":"Rust","url":"https://rust-lang.org","content":"Systems language"}
+    ]}"#,
+    );
+    mock.respond(
+        "/md",
+        200,
+        r##"{"markdown":"# Rust\n\nFast.","success":true}"##,
+    );
+    let host = mock.serve().await;
+    let ext = WebSearchExtension::from_configs(
+        &WebSearchConfig {
+            provider: Some("searxng".into()),
+            searxng: Some(SearxngConfig {
+                base_url: Some(host.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &WebFetchConfig {
+            provider: Some("crawl4ai".into()),
+            crawl4ai: Some(Crawl4aiConfig {
+                base_url: Some(host),
+                ..Default::default()
+            }),
+        },
+    );
+
+    let search = call(&ext, "web_search", json!({"query": "rust"})).await;
+    assert!(!search.is_error, "{search:?}");
+    let fetch = call(&ext, "web_fetch", json!({"url": "https://rust-lang.org"})).await;
+    assert!(!fetch.is_error, "{fetch:?}");
+    assert_eq!(
+        fetch.content[0]["text"].as_str().unwrap(),
+        "Title: Rust\n\nContent:\n# Rust\n\nFast.\n\nLinks found: 0"
+    );
+
+    let targets: Vec<String> = (0..mock.request_count())
+        .map(|i| mock.request(i).0)
+        .collect();
+    assert_eq!(targets[0], "/search?q=rust&format=json&pageno=1");
+    assert_eq!(targets[1], "/md");
+}
+
+// ============================================================================
+// SearXNG 后端的 web_fetch
+// ============================================================================
+
+#[tokio::test]
+async fn test_searxng_fetch_reports_missing_fetch_backend() {
+    // SearXNG 只有搜索 API：写清楚该配哪个段，而不是发一个注定 404 的请求
+    let mock = MockOllama::new();
+    let ext = WebSearchExtension::new().with_searxng(&mock.serve().await);
+
+    let output = call(&ext, "web_fetch", json!({"url": "https://example.com"})).await;
+    assert!(output.is_error);
+    let text = output.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("no backend available")
+            && text.contains("webFetch.provider")
+            && text.contains("'crawl4ai'"),
+        "unexpected: {text}"
+    );
+    // 不产生任何网络请求
+    assert_eq!(mock.request_count(), 0);
 }

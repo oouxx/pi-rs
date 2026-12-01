@@ -72,6 +72,11 @@ pi-rs --acp
 
 编辑器会通过标准输入输出与 π 通信，你可以在编辑器里选择模型、调整思考强度、查看工具执行进度与输出。
 
+同时支持协议 **v1**（稳定版，默认）与 **v2**（preview）：版本按连接的
+`initialize` 协商，客户端请求 `"protocolVersion": 2` 即自动切到 v2
+（prompt 受理/`state_update` 生命周期、upsert 式更新、config option 取代 mode）。
+实现与已知差异见 [docs/ACP_V2.md](docs/ACP_V2.md)。
+
 ### 其他模式
 
 ```bash

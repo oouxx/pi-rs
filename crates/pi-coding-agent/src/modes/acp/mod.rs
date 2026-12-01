@@ -13,19 +13,30 @@ pub mod agent;
 pub mod session;
 pub mod slash_commands;
 pub mod translate;
+pub mod v2;
 
 use std::sync::Arc;
 
 use agent_client_protocol as acp;
 use agent_client_protocol::Client as _;
 use futures::future::LocalBoxFuture;
+use tokio::io::{AsyncBufReadExt, AsyncRead};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use self::agent::PiAcpAgent;
 
+/// Protocol versions this agent can serve.
+const V2_MIN_VERSION: u16 = 2;
+
 /// Run the ACP server: speak ACP JSON-RPC over stdin/stdout until the
 /// client disconnects.
+///
+/// The protocol version is negotiated per connection: ACP requires the client
+/// to send `initialize` first, so the first frame decides whether this process
+/// serves stable protocol **v1** (through the upstream `agent-client-protocol`
+/// SDK) or preview protocol **v2** (through [`v2`]). Both share the same
+/// session layer, so a client can use either version against the same binary.
 ///
 /// `enable_extensions` 对应 CLI `--no-extensions`：为 true 时新会话注册内置
 /// Rust 扩展（subagent/web_search）。
@@ -36,52 +47,175 @@ pub async fn run_acp_mode(
     trust_override: Option<bool>,
     default_project_trust: Option<crate::core::project_trust::DefaultProjectTrust>,
 ) -> i32 {
-    let outgoing = tokio::io::stdout().compat_write();
-    let incoming = tokio::io::stdin().compat();
-
     let local_set = tokio::task::LocalSet::new();
-    let result = local_set
+    local_set
         .run_until(async move {
-            let (notif_tx, mut notif_rx) =
-                mpsc::unbounded_channel::<(acp::SessionNotification, oneshot::Sender<()>)>();
+            // ACP frames are newline-delimited JSON. Read the first frame to
+            // decide which protocol version serves this connection; the
+            // `BufReader` keeps any further buffered bytes for the chosen path.
+            let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let mut first = Vec::new();
+            match stdin.read_until(b'\n', &mut first).await {
+                // The client closed the connection without initializing.
+                Ok(0) => return 0,
+                Ok(_) => {}
+                Err(_) => return 1,
+            }
 
-            let spawn: Arc<dyn Fn(LocalBoxFuture<'static, ()>)> = Arc::new(|fut| {
-                tokio::task::spawn_local(fut);
-            });
-            let spawn_for_agent = spawn.clone();
-
-            let agent = PiAcpAgent::new(notif_tx, spawn_for_agent)
-                .with_extensions(enable_extensions)
-                .with_model(cli_provider, cli_model)
-                .with_trust(trust_override, default_project_trust);
-            let (conn, handle_io) =
-                acp::AgentSideConnection::new(agent, outgoing, incoming, move |fut| {
-                    spawn(fut);
-                });
-
-            // Forward session notifications from session tasks to the client.
-            tokio::task::spawn_local(async move {
-                while let Some((notification, ack)) = notif_rx.recv().await {
-                    let _result = conn.session_notification(notification).await;
-                    let _ = ack.send(());
-                }
-            });
-
-            let io_result = handle_io.await;
-            // Kill any background processes left running by bash commands
-            // (matching TS interactive-mode shutdown / signal handlers which
-            // call `killTrackedDetachedChildren()`).
-            crate::utils::shell::kill_tracked_detached_children();
-            io_result
+            serve(
+                stdin,
+                tokio::io::stdout(),
+                first,
+                AcpOptions {
+                    enable_extensions,
+                    cli_provider,
+                    cli_model,
+                    trust_override,
+                    default_project_trust,
+                    base_dir: None,
+                },
+            )
+            .await
         })
-        .await;
+        .await
+}
 
-    match result {
+/// Options shared by both protocol front-ends.
+struct AcpOptions {
+    enable_extensions: bool,
+    cli_provider: Option<String>,
+    cli_model: Option<String>,
+    trust_override: Option<bool>,
+    default_project_trust: Option<crate::core::project_trust::DefaultProjectTrust>,
+    /// Session storage root; `None` uses the real agent directory.
+    base_dir: Option<std::path::PathBuf>,
+}
+
+/// Route one negotiated connection to the implementation for its protocol
+/// version.
+///
+/// `first_frame` is the already-read `initialize` frame; it is handed to the
+/// chosen implementation unchanged, followed by the rest of `reader`.
+async fn serve<R, W>(reader: R, writer: W, first_frame: Vec<u8>, options: AcpOptions) -> i32
+where
+    R: AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + 'static,
+{
+    if peek_protocol_version(&first_frame) >= V2_MIN_VERSION {
+        let v2_options = v2::V2Options {
+            enable_extensions: options.enable_extensions,
+            cli_provider: options.cli_provider,
+            cli_model: options.cli_model,
+            trust_override: options.trust_override,
+            default_project_trust: options.default_project_trust,
+            base_dir: options.base_dir,
+        };
+        return v2::run_v2_mode(reader, writer, first_frame, v2_options).await;
+    }
+    run_v1_mode(reader, writer, first_frame, options).await
+}
+
+/// Serve stable ACP protocol v1 through the upstream SDK.
+async fn run_v1_mode<R, W>(reader: R, writer: W, first_frame: Vec<u8>, options: AcpOptions) -> i32
+where
+    R: AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let outgoing = writer.compat_write();
+    let incoming = PrefixedReader::new(first_frame, reader).compat();
+
+    let (notif_tx, mut notif_rx) =
+        mpsc::unbounded_channel::<(acp::SessionNotification, oneshot::Sender<()>)>();
+
+    let spawn: Arc<dyn Fn(LocalBoxFuture<'static, ()>)> = Arc::new(|fut| {
+        tokio::task::spawn_local(fut);
+    });
+    let spawn_for_agent = spawn.clone();
+
+    let agent = match options.base_dir {
+        Some(base_dir) => PiAcpAgent::with_base_dir(notif_tx, spawn_for_agent, base_dir),
+        None => PiAcpAgent::new(notif_tx, spawn_for_agent),
+    }
+    .with_extensions(options.enable_extensions)
+    .with_model(options.cli_provider, options.cli_model)
+    .with_trust(options.trust_override, options.default_project_trust);
+    let (conn, handle_io) = acp::AgentSideConnection::new(agent, outgoing, incoming, move |fut| {
+        spawn(fut);
+    });
+
+    // Forward session notifications from session tasks to the client.
+    tokio::task::spawn_local(async move {
+        while let Some((notification, ack)) = notif_rx.recv().await {
+            let _result = conn.session_notification(notification).await;
+            let _ = ack.send(());
+        }
+    });
+
+    let io_result = handle_io.await;
+    // Kill any background processes left running by bash commands
+    // (matching TS interactive-mode shutdown / signal handlers which
+    // call `killTrackedDetachedChildren()`).
+    crate::utils::shell::kill_tracked_detached_children();
+    match io_result {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("[pi] ACP connection error: {e}");
             1
         }
+    }
+}
+
+/// The protocol version the client requested in its `initialize` frame.
+///
+/// Unparsable frames and missing versions fall back to v1, which keeps the
+/// existing v1 fallback-to-latest behaviour (the SDK then answers the frame).
+fn peek_protocol_version(frame: &[u8]) -> u16 {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(frame) else {
+        return 1;
+    };
+    value
+        .get("params")
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|version| u16::try_from(version).ok())
+        .unwrap_or(1)
+}
+
+/// An [`AsyncRead`] that yields an already-consumed prefix before delegating to
+/// the underlying stream (used to replay the peeked `initialize` frame).
+struct PrefixedReader<R> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: R,
+}
+
+impl<R> PrefixedReader<R> {
+    fn new(prefix: Vec<u8>, inner: R) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.offset < this.prefix.len() {
+            let remaining = this.prefix.len() - this.offset;
+            let len = remaining.min(buf.remaining());
+            let start = this.offset;
+            let end = start + len;
+            buf.put_slice(&this.prefix[start..end]);
+            this.offset = end;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -247,6 +381,103 @@ mod tests {
                 assert_eq!(err.code, acp::ErrorCode::InvalidParams);
             })
             .await;
+    }
+
+    /// The peeked `initialize` frame selects the protocol front-end: a v2
+    /// request is served by the v2 server, a v1 request keeps the upstream SDK.
+    #[tokio::test]
+    async fn routes_by_negotiated_protocol_version() {
+        let local_set = tokio::task::LocalSet::new();
+        local_set
+            .run_until(async {
+                for version in [1u16, 2] {
+                    let temp = tempfile::tempdir().expect("tempdir");
+                    let (client_out, agent_in) = duplex(64 * 1024);
+                    let (agent_out, client_in) = duplex(64 * 1024);
+
+                    let mut params = serde_json::json!({
+                        "protocolVersion": version,
+                        "capabilities": {},
+                    });
+                    if version >= 2 {
+                        params["info"] =
+                            serde_json::json!({ "name": "test-client", "version": "0.0.0" });
+                    } else {
+                        params["clientInfo"] =
+                            serde_json::json!({ "name": "test-client", "version": "0.0.0" });
+                    }
+                    let frame = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "initialize",
+                        "params": params,
+                    });
+                    let mut first = serde_json::to_vec(&frame).expect("serialize frame");
+                    first.push(b'\n');
+
+                    let options = AcpOptions {
+                        enable_extensions: false,
+                        cli_provider: None,
+                        cli_model: None,
+                        trust_override: Some(false),
+                        default_project_trust: None,
+                        base_dir: Some(temp.path().to_path_buf()),
+                    };
+                    tokio::task::spawn_local(async move {
+                        let _ = serve(
+                            tokio::io::BufReader::new(agent_in),
+                            agent_out,
+                            first,
+                            options,
+                        )
+                        .await;
+                    });
+
+                    let mut reader = tokio::io::BufReader::new(client_in);
+                    let mut line = Vec::new();
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        tokio::io::AsyncBufReadExt::read_until(&mut reader, b'\n', &mut line),
+                    )
+                    .await
+                    .expect("timed out waiting for the initialize response")
+                    .expect("read initialize response");
+                    let response: serde_json::Value =
+                        serde_json::from_slice(&line).expect("response is JSON");
+                    assert_eq!(
+                        response["result"]["protocolVersion"],
+                        serde_json::json!(version),
+                        "version {version} routed to the wrong front-end: {response}"
+                    );
+                    if version == 2 {
+                        // v2 shape: required `info` + `capabilities`.
+                        assert!(response["result"]["info"]["name"].is_string());
+                        assert!(response["result"]["capabilities"]["session"].is_object());
+                        assert!(response["result"].get("agentCapabilities").is_none());
+                    } else {
+                        // v1 shape: `agentCapabilities` / `agentInfo`.
+                        assert!(response["result"]["agentCapabilities"].is_object());
+                        assert!(response["result"].get("capabilities").is_none());
+                    }
+                    drop(client_out);
+                }
+            })
+            .await;
+    }
+
+    #[test]
+    fn peeks_the_requested_protocol_version() {
+        let v2 =
+            br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2}}"#;
+        assert_eq!(peek_protocol_version(v2), 2);
+        let v1 =
+            br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
+        assert_eq!(peek_protocol_version(v1), 1);
+        // Unknown / malformed frames fall back to v1, which keeps the SDK's
+        // fallback-to-latest behaviour.
+        assert_eq!(peek_protocol_version(b"not json"), 1);
+        let missing = br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+        assert_eq!(peek_protocol_version(missing), 1);
     }
 
     /// `session/new` must advertise slash commands via

@@ -351,6 +351,7 @@ impl SessionRegistry {
         notif_tx: mpsc::UnboundedSender<(acp::SessionNotification, oneshot::Sender<()>)>,
         spawn: &Arc<dyn Fn(futures::future::LocalBoxFuture<'static, ()>)>,
         cwd_override: Option<&str>,
+        replay: bool,
     ) -> Result<(), String> {
         // Tear down an already-active session (without deleting its file) so
         // we can start fresh and replay history.
@@ -404,7 +405,7 @@ impl SessionRegistry {
             file_commands: load_slash_commands(&cwd),
             startup_info: None,
             startup_info_sent: false,
-            replay_history: true,
+            replay_history: replay,
             prompt_queue: std::collections::VecDeque::new(),
             turn_done_rx: None,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -541,12 +542,8 @@ impl SessionRegistry {
         settings_manager: Option<crate::core::settings_manager::SettingsManager>,
     ) -> Result<(AgentSession, Vec<McpConnection>), String> {
         let agent_dir = crate::config::get_agent_dir();
-        let mcp_connections = connect_mcp_servers(
-            mcp_servers,
-            cwd,
-            &agent_dir.to_string_lossy(),
-        )
-        .await?;
+        let mcp_connections =
+            connect_mcp_servers(mcp_servers, cwd, &agent_dir.to_string_lossy()).await?;
         let custom_tools: Option<Vec<crate::core::extensions::ToolDefinition>> = None;
         let (cwd_owned, session_file_owned, session_dir_owned) = (
             cwd.to_string(),
@@ -641,16 +638,13 @@ impl SessionRegistry {
             let wait = Arc::new(move || {
                 let mut ready_rx = ready_rx.clone();
                 Box::pin(async move {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        async {
-                            while !*ready_rx.borrow() {
-                                if ready_rx.changed().await.is_err() {
-                                    break;
-                                }
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while !*ready_rx.borrow() {
+                            if ready_rx.changed().await.is_err() {
+                                break;
                             }
-                        },
-                    )
+                        }
+                    })
                     .await;
                 }) as futures::future::BoxFuture<'static, ()>
             });
@@ -669,6 +663,15 @@ impl SessionRegistry {
     /// subdirectories) so the list is scoped to this agent's storage.
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    /// Close a session: stop its task and drop the in-memory handle while
+    /// keeping the persisted record, so the session can still be resumed or
+    /// loaded later (ACP v2 `session/close` semantics).
+    pub fn close(&mut self, session_id: &acp::SessionId) {
+        if let Some(handle) = self.sessions.remove(session_id) {
+            let _ = handle.send(SessionCommand::Shutdown);
+        }
     }
 
     /// Delete a session: stop its task, remove it from the registry and the
@@ -1988,7 +1991,7 @@ mod tests {
         assert_eq!(reg.list()[0].session_id, sid);
 
         // Loading by ID resumes it.
-        reg.load(&sid, &[], notif_tx(), &spawn, None)
+        reg.load(&sid, &[], notif_tx(), &spawn, None, true)
             .await
             .expect("load cross-process");
         assert!(
@@ -1997,7 +2000,7 @@ mod tests {
         );
 
         // Loading again is a no-op (already running in memory).
-        reg.load(&sid, &[], notif_tx(), &spawn, None)
+        reg.load(&sid, &[], notif_tx(), &spawn, None, true)
             .await
             .expect("re-load is a no-op");
     }
@@ -2011,7 +2014,7 @@ mod tests {
         let mut reg = SessionRegistry::with_base_dir(base.path().to_path_buf());
         let unknown = acp::SessionId::new(Uuid::new_v4().to_string());
         let err = reg
-            .load(&unknown, &[], notif_tx(), &spawn, None)
+            .load(&unknown, &[], notif_tx(), &spawn, None, true)
             .await
             .unwrap_err();
         assert!(err.contains("not found"), "unexpected error: {err}");

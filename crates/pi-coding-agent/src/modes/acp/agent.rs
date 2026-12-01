@@ -234,6 +234,7 @@ impl acp::Agent for PiAcpAgent {
                 self.notif_tx.clone(),
                 &self.spawn,
                 Some(&cwd),
+                true,
             )
             .await
             .map_err(invalid_params_err)?;
@@ -573,7 +574,7 @@ impl PiAcpAgent {
 
 /// Fallback available-commands list (file-based + built-in) used when the
 /// session task is busy (matching pi-acp's fallback path).
-fn fallback_commands(cwd: &str) -> Vec<acp::AvailableCommand> {
+pub(super) fn fallback_commands(cwd: &str) -> Vec<acp::AvailableCommand> {
     let file_commands = load_slash_commands(cwd);
     let mut commands = to_available_commands(&file_commands);
     commands.extend(builtin_available_commands());
@@ -583,7 +584,7 @@ fn fallback_commands(cwd: &str) -> Vec<acp::AvailableCommand> {
 /// Build the startup-info block emitted as the first chunk of the first
 /// prompt (mirrors pi-acp's `buildStartupInfo` — pi version + context +
 /// skills + prompts + extensions).
-fn build_startup_info(cwd: &str) -> String {
+pub(super) fn build_startup_info(cwd: &str) -> String {
     let mut md = Vec::new();
     md.push(format!("pi-coding-agent v{}", config::VERSION));
     md.push("---".to_string());
@@ -688,7 +689,7 @@ fn collect_skill_md(root: &std::path::Path, out: &mut Vec<String>) {
 /// matching pi-acp's `promptToPiMessage`: text is concatenated, resource
 /// links / embedded resources / audio become human-readable context markers,
 /// and images are passed through as pi content blocks.
-fn extract_prompt(
+pub(super) fn extract_prompt(
     prompt: &[acp::ContentBlock],
 ) -> (String, Vec<pi_agent_core::pi_ai_types::ContentBlock>) {
     let mut text_parts = Vec::new();
@@ -759,7 +760,9 @@ fn base64_decode_len(data: &str) -> usize {
 
 /// Resolve a `provider/model` string (or a bare model id, resolved via the
 /// builtin model list) to a pi `Model`, matching pi-acp's `setSessionModel`.
-async fn resolve_model(value: &str) -> Result<pi_agent_core::pi_ai_types::Model, acp::Error> {
+pub(super) async fn resolve_model(
+    value: &str,
+) -> Result<pi_agent_core::pi_ai_types::Model, acp::Error> {
     let models = crate::core::model_registry::ModelRegistry::builtin_models_list();
     let registry = crate::core::model_registry::ModelRegistry::new(models);
     let (provider, model_id) = match value.split_once('/') {
@@ -782,7 +785,7 @@ async fn resolve_model(value: &str) -> Result<pi_agent_core::pi_ai_types::Model,
 
 /// Whether a string is a valid thinking level (matching pi-acp's
 /// `isThinkingLevel`).
-fn is_thinking_level(x: &str) -> bool {
+pub(super) fn is_thinking_level(x: &str) -> bool {
     matches!(x, "off" | "minimal" | "low" | "medium" | "high" | "xhigh")
 }
 

@@ -36,7 +36,10 @@ pub struct RuntimeToolManager {
 impl std::fmt::Debug for RuntimeToolManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeToolManager")
-            .field("tools", &self.definitions.read().map(|defs| defs.len()).unwrap_or(0))
+            .field(
+                "tools",
+                &self.definitions.read().map(|defs| defs.len()).unwrap_or(0),
+            )
             .finish()
     }
 }
@@ -55,11 +58,7 @@ type AgentToolExecuteFn = Arc<
             String,
             Value,
             Option<tokio::sync::watch::Receiver<bool>>,
-            Option<
-                Arc<
-                    dyn Fn(pi_agent_core::types::AgentToolResult<Value>) + Send + Sync,
-                >,
-            >,
+            Option<Arc<dyn Fn(pi_agent_core::types::AgentToolResult<Value>) + Send + Sync>>,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
@@ -119,11 +118,14 @@ fn agent_tool_from_definition(definition: &ToolDefinition) -> DynTool {
             .parameters
             .clone()
             .unwrap_or_else(|| json!({"type": "object", "properties": {}, "required": []})),
-        execution_mode: definition.execution_mode.as_deref().and_then(|mode| match mode {
-            "sequential" => Some(pi_agent_core::pi_ai_types::ToolExecutionMode::Sequential),
-            "parallel" => Some(pi_agent_core::pi_ai_types::ToolExecutionMode::Parallel),
-            _ => None,
-        }),
+        execution_mode: definition
+            .execution_mode
+            .as_deref()
+            .and_then(|mode| match mode {
+                "sequential" => Some(pi_agent_core::pi_ai_types::ToolExecutionMode::Sequential),
+                "parallel" => Some(pi_agent_core::pi_ai_types::ToolExecutionMode::Parallel),
+                _ => None,
+            }),
         prepare_arguments: None,
         execute,
     }
@@ -132,7 +134,10 @@ fn agent_tool_from_definition(definition: &ToolDefinition) -> DynTool {
 impl RuntimeToolManager {
     /// Bind the agent that receives direct tools.
     pub fn set_agent(&self, agent: Arc<Agent>) {
-        *self.agent.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(agent);
+        *self
+            .agent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(agent);
     }
 
     /// Mark that `tool_search` was registered by the session's initial setup.
@@ -183,8 +188,7 @@ impl RuntimeToolManager {
                     let matches = manager.search(&query, &active, limit);
                     let additions: Vec<Arc<DynTool>> =
                         matches.iter().map(|(_, tool)| Arc::clone(tool)).collect();
-                    let names: Vec<String> =
-                        matches.iter().map(|(name, _)| name.clone()).collect();
+                    let names: Vec<String> = matches.iter().map(|(name, _)| name.clone()).collect();
                     if additions.is_empty() {
                         return Ok(pi_agent_core::types::AgentToolResult {
                             content: vec![pi_agent_core::pi_ai_types::text_block(
@@ -277,7 +281,11 @@ impl RuntimeToolManager {
     }
 
     /// Add initial searchable tools to the index.
-    pub fn seed_search(&self, documents: Vec<ToolSearchDocument>, registry: HashMap<String, Arc<DynTool>>) {
+    pub fn seed_search(
+        &self,
+        documents: Vec<ToolSearchDocument>,
+        registry: HashMap<String, Arc<DynTool>>,
+    ) {
         let mut search = self
             .search
             .write()
@@ -292,7 +300,10 @@ impl RuntimeToolManager {
         if definitions.is_empty() {
             return;
         }
-        if definitions.iter().any(|definition| searchable(definition.exposure)) {
+        if definitions
+            .iter()
+            .any(|definition| searchable(definition.exposure))
+        {
             self.ensure_tool_search().await;
         }
         let mut direct_tools = Vec::new();
@@ -311,7 +322,10 @@ impl RuntimeToolManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for definition in definitions {
                 let tool = Arc::new(agent_tool_from_definition(&definition)) as Arc<DynTool>;
-                match registry.iter_mut().find(|tool| tool.name == definition.name) {
+                match registry
+                    .iter_mut()
+                    .find(|tool| tool.name == definition.name)
+                {
                     Some(existing) => *existing = Arc::clone(&tool),
                     None => registry.push(Arc::clone(&tool)),
                 }
@@ -332,7 +346,9 @@ impl RuntimeToolManager {
                         definition.parameters.as_ref(),
                         namespace,
                     ));
-                    search.registry.insert(definition.name.clone(), Arc::clone(&tool));
+                    search
+                        .registry
+                        .insert(definition.name.clone(), Arc::clone(&tool));
                 }
                 if direct(definition.exposure) {
                     direct_tools.push(Arc::clone(&tool));
@@ -485,10 +501,9 @@ mod tests {
     fn searchable_tools_enter_the_index() {
         let manager = std::sync::Arc::new(RuntimeToolManager::default());
         manager.seed_search(Vec::new(), HashMap::new());
-        futures::executor::block_on(manager.register(vec![definition(
-            "search_me",
-            ToolExposure::Deferred,
-        )]));
+        futures::executor::block_on(
+            manager.register(vec![definition("search_me", ToolExposure::Deferred)]),
+        );
         let matches = manager.search("search", &HashSet::new(), 8);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].0, "search_me");

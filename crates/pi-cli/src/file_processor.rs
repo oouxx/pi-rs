@@ -107,37 +107,35 @@ pub fn process_file_arguments_with_options(
 
         // Detect if it's an image file
         match detect_supported_image_mime_type_from_file(&path_str) {
-            Ok(Some(mime_type)) => {
-                match read_image_bytes(&path_str) {
-                    Ok(buffer) => match pi_coding_agent::utils::image_process::process_image(
-                        &buffer,
-                        &mime_type,
-                        options.auto_resize_images,
-                        None,
-                    ) {
-                        Ok(processed) => {
-                            images.push(ImageAttachment {
-                                data: processed.data,
-                                mime_type: processed.mime_type,
-                            });
-                            if processed.hints.is_empty() {
-                                text.push_str(&format!("<file name=\"{path_str}\"></file>\n"));
-                            } else {
-                                text.push_str(&format!(
-                                    "<file name=\"{path_str}\">{}</file>\n",
-                                    processed.hints.join("\n")
-                                ));
-                            }
+            Ok(Some(mime_type)) => match read_image_bytes(&path_str) {
+                Ok(buffer) => match pi_coding_agent::utils::image_process::process_image(
+                    &buffer,
+                    &mime_type,
+                    options.auto_resize_images,
+                    None,
+                ) {
+                    Ok(processed) => {
+                        images.push(ImageAttachment {
+                            data: processed.data,
+                            mime_type: processed.mime_type,
+                        });
+                        if processed.hints.is_empty() {
+                            text.push_str(&format!("<file name=\"{path_str}\"></file>\n"));
+                        } else {
+                            text.push_str(&format!(
+                                "<file name=\"{path_str}\">{}</file>\n",
+                                processed.hints.join("\n")
+                            ));
                         }
-                        Err(e) => {
-                            text.push_str(&format!("<file name=\"{path_str}\">{e}</file>\n"));
-                        }
-                    },
+                    }
                     Err(e) => {
                         text.push_str(&format!("<file name=\"{path_str}\">{e}</file>\n"));
                     }
+                },
+                Err(e) => {
+                    text.push_str(&format!("<file name=\"{path_str}\">{e}</file>\n"));
                 }
-            }
+            },
             Ok(None) => {
                 // Text file
                 match read_text_file(&path_str) {

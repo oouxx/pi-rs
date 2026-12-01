@@ -80,8 +80,9 @@ impl Clone for RootsProvider {
 /// Progress callback for one request.
 pub type ProgressFn = Arc<dyn Fn(ProgressNotification) + Send + Sync>;
 /// Handler for a server-to-client request.
-pub type RequestHandler =
-    Arc<dyn Fn(Option<Value>, CancellationToken) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
+pub type RequestHandler = Arc<
+    dyn Fn(Option<Value>, CancellationToken) -> BoxFuture<'static, Result<Value>> + Send + Sync,
+>;
 /// Notification listener.
 pub type NotificationListener = Arc<dyn Fn(Option<Value>) + Send + Sync>;
 /// Error listener.
@@ -172,7 +173,9 @@ type ErrorEntry = (ListenerId, ErrorListener);
 type CloseEntry = (ListenerId, CloseListener);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -180,7 +183,8 @@ fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 }
 
 fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// An MCP client.
@@ -348,7 +352,12 @@ impl McpClient {
                 },
             };
             let value = self
-                .request_internal("initialize", Some(serde_json::to_value(params)?), McpRequestOptions::default(), true)
+                .request_internal(
+                    "initialize",
+                    Some(serde_json::to_value(params)?),
+                    McpRequestOptions::default(),
+                    true,
+                )
                 .await?;
             let result = validate_initialize_result(value)?;
             if !SUPPORTED_PROTOCOL_VERSIONS.contains(&result.protocol_version.as_str()) {
@@ -362,7 +371,8 @@ impl McpClient {
             *write(&self.inner.server_capabilities) = Some(result.capabilities.clone());
             *write(&self.inner.instructions) = result.instructions.clone();
             transport.set_protocol_version(&result.protocol_version);
-            self.notify_internal("notifications/initialized", None, true).await?;
+            self.notify_internal("notifications/initialized", None, true)
+                .await?;
             self.set_state(ClientState::Connected);
             Ok(result)
         }
@@ -503,7 +513,8 @@ impl McpClient {
 
     fn require_transport(&self, allow_connecting: bool) -> Result<Arc<dyn McpTransport>> {
         let state = self.connection_state();
-        if state == ClientState::Connected || (allow_connecting && state == ClientState::Connecting) {
+        if state == ClientState::Connected || (allow_connecting && state == ClientState::Connecting)
+        {
             if let Some(transport) = self.transport() {
                 return Ok(transport);
             }
@@ -582,7 +593,10 @@ impl McpClient {
             .await?;
         items
             .into_iter()
-            .map(|item| serde_json::from_value(item).map_err(|error| McpError::InvalidResponse(error.to_string())))
+            .map(|item| {
+                serde_json::from_value(item)
+                    .map_err(|error| McpError::InvalidResponse(error.to_string()))
+            })
             .collect()
     }
 
@@ -604,7 +618,8 @@ impl McpClient {
                         }
                     }
                 }
-                serde_json::from_value(item).map_err(|error| McpError::InvalidResponse(error.to_string()))
+                serde_json::from_value(item)
+                    .map_err(|error| McpError::InvalidResponse(error.to_string()))
             })
             .collect()
     }
@@ -648,10 +663,15 @@ impl McpClient {
         options: McpRequestOptions,
     ) -> Result<Vec<ResourceTemplate>> {
         let items = self
-            .list_all("resources/templates/list", "resourceTemplates", options, |item| {
-                item.get("uriTemplate").is_some_and(Value::is_string)
-                    && is_absent_or_string(item.get("name"))
-            })
+            .list_all(
+                "resources/templates/list",
+                "resourceTemplates",
+                options,
+                |item| {
+                    item.get("uriTemplate").is_some_and(Value::is_string)
+                        && is_absent_or_string(item.get("name"))
+                },
+            )
             .await?;
         items
             .into_iter()
@@ -663,7 +683,8 @@ impl McpClient {
                         }
                     }
                 }
-                serde_json::from_value(item).map_err(|error| McpError::InvalidResponse(error.to_string()))
+                serde_json::from_value(item)
+                    .map_err(|error| McpError::InvalidResponse(error.to_string()))
             })
             .collect()
     }
@@ -675,10 +696,16 @@ impl McpClient {
         options: McpRequestOptions,
     ) -> Result<ListResourceTemplatesResult> {
         let items = self
-            .list_page("resources/templates/list", "resourceTemplates", cursor, options, |item| {
-                item.get("uriTemplate").is_some_and(Value::is_string)
-                    && is_absent_or_string(item.get("name"))
-            })
+            .list_page(
+                "resources/templates/list",
+                "resourceTemplates",
+                cursor,
+                options,
+                |item| {
+                    item.get("uriTemplate").is_some_and(Value::is_string)
+                        && is_absent_or_string(item.get("name"))
+                },
+            )
             .await?;
         Ok(ListResourceTemplatesResult {
             resource_templates: items
@@ -785,7 +812,9 @@ impl McpClient {
         let transport = write(&self.inner.transport).take();
         let disposers = std::mem::take(&mut *lock(&self.inner.disposers));
         drop(disposers);
-        self.mark_closed(McpError::ConnectionClosed("MCP connection closed".to_string()));
+        self.mark_closed(McpError::ConnectionClosed(
+            "MCP connection closed".to_string(),
+        ));
         if let Some(transport) = transport {
             transport.close().await?;
         }
@@ -859,10 +888,17 @@ impl McpClient {
         let response = match result {
             Ok(value) => JsonRpcMessage::success(
                 request.id,
-                if value.is_null() { Value::Object(Map::new()) } else { value },
+                if value.is_null() {
+                    Value::Object(Map::new())
+                } else {
+                    value
+                },
             ),
             Err(McpError::JsonRpc {
-                code, message, data, ..
+                code,
+                message,
+                data,
+                ..
             }) => JsonRpcMessage::error(
                 request.id,
                 JsonRpcErrorObject {
@@ -913,7 +949,9 @@ impl McpClient {
         let Ok(notification) = serde_json::from_value::<ProgressNotification>(value.clone()) else {
             return;
         };
-        let request_id = lock(&self.inner.progress_requests).get(&notification.progress_token).cloned();
+        let request_id = lock(&self.inner.progress_requests)
+            .get(&notification.progress_token)
+            .cloned();
         let Some(request_id) = request_id else {
             return;
         };
@@ -950,7 +988,13 @@ impl McpClient {
         }
     }
 
-    fn cancel_pending(&self, id: &JsonRpcId, error: McpError, notify_server: bool, reason: Option<&str>) {
+    fn cancel_pending(
+        &self,
+        id: &JsonRpcId,
+        error: McpError,
+        notify_server: bool,
+        reason: Option<&str>,
+    ) {
         let Some(entry) = ({
             let mut pending = lock(&self.inner.pending);
             pending.remove(id)
@@ -964,14 +1008,20 @@ impl McpClient {
         }
         if let Some(transport) = self.transport() {
             let mut params = Map::new();
-            params.insert("requestId".to_string(), serde_json::to_value(id).unwrap_or(Value::Null));
+            params.insert(
+                "requestId".to_string(),
+                serde_json::to_value(id).unwrap_or(Value::Null),
+            );
             if let Some(reason) = reason {
                 params.insert("reason".to_string(), Value::String(reason.to_string()));
             }
             tokio::spawn(async move {
                 let _ = transport
                     .send(
-                        JsonRpcMessage::notification("notifications/cancelled", Some(Value::Object(params))),
+                        JsonRpcMessage::notification(
+                            "notifications/cancelled",
+                            Some(Value::Object(params)),
+                        ),
                         McpTransportSendOptions::default(),
                     )
                     .await;
@@ -987,7 +1037,9 @@ impl McpClient {
     }
 
     fn handle_transport_close(&self) {
-        self.mark_closed(McpError::ConnectionClosed("MCP connection closed".to_string()));
+        self.mark_closed(McpError::ConnectionClosed(
+            "MCP connection closed".to_string(),
+        ));
     }
 
     fn mark_closed(&self, error: McpError) {
@@ -1003,7 +1055,9 @@ impl McpClient {
         };
         for entry in pending {
             self.finish_pending(&entry);
-            let _ = entry.sender.send(Err(McpError::ConnectionClosed(error.to_string())));
+            let _ = entry
+                .sender
+                .send(Err(McpError::ConnectionClosed(error.to_string())));
         }
         let incoming = {
             let mut incoming = lock(&self.inner.incoming);
@@ -1094,10 +1148,14 @@ fn validate_list_page(
     is_item: &impl Fn(&Map<String, Value>) -> bool,
 ) -> Result<ListPage> {
     let Some(object) = value.as_object() else {
-        return Err(McpError::invalid_request(format!("Invalid MCP {method} result")));
+        return Err(McpError::invalid_request(format!(
+            "Invalid MCP {method} result"
+        )));
     };
     let Some(items) = object.get(key).and_then(Value::as_array) else {
-        return Err(McpError::invalid_request(format!("Invalid MCP {method} result")));
+        return Err(McpError::invalid_request(format!(
+            "Invalid MCP {method} result"
+        )));
     };
     for item in items {
         let Some(item) = item.as_object() else {
@@ -1127,12 +1185,18 @@ fn validate_list_page(
     })
 }
 
-fn validate_read_resource_result(value: Value) -> Result<crate::protocol::types::ReadResourceResult> {
+fn validate_read_resource_result(
+    value: Value,
+) -> Result<crate::protocol::types::ReadResourceResult> {
     let Some(object) = value.as_object() else {
-        return Err(McpError::invalid_request("Invalid MCP resources/read result"));
+        return Err(McpError::invalid_request(
+            "Invalid MCP resources/read result",
+        ));
     };
     let Some(contents) = object.get("contents").and_then(Value::as_array) else {
-        return Err(McpError::invalid_request("Invalid MCP resources/read result"));
+        return Err(McpError::invalid_request(
+            "Invalid MCP resources/read result",
+        ));
     };
     for item in contents {
         let Some(item) = item.as_object() else {

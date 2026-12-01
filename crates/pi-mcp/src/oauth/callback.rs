@@ -157,7 +157,14 @@ impl OAuthCallbackServer {
                     let render_page = render_page.clone();
                     let redirect_url = redirect_url.clone();
                     tokio::spawn(async move {
-                        handle_connection(stream, &redirect_url, &paths, &pending, render_page.as_ref()).await;
+                        handle_connection(
+                            stream,
+                            &redirect_url,
+                            &paths,
+                            &pending,
+                            render_page.as_ref(),
+                        )
+                        .await;
                     });
                 }
             })
@@ -184,7 +191,9 @@ impl OAuthCallbackServer {
         {
             let mut pending = self.pending.lock().await;
             if pending.contains_key(state) {
-                return Err(OAuthError::Message("OAuth state is already pending".to_string()));
+                return Err(OAuthError::Message(
+                    "OAuth state is already pending".to_string(),
+                ));
             }
             pending.insert(
                 state.to_string(),
@@ -196,7 +205,9 @@ impl OAuthCallbackServer {
         }
         match tokio::time::timeout(self.timeout, receiver).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(OAuthError::Message("OAuth callback channel closed".to_string())),
+            Ok(Err(_)) => Err(OAuthError::Message(
+                "OAuth callback channel closed".to_string(),
+            )),
             Err(_) => {
                 self.pending.lock().await.remove(state);
                 Err(OAuthError::Message("OAuth callback timed out".to_string()))
@@ -210,12 +221,15 @@ impl OAuthCallbackServer {
         self.accept_task.abort();
         let pending = {
             let mut pending = self.pending.lock().await;
-            pending.drain().map(|(_, pending)| pending).collect::<Vec<_>>()
+            pending
+                .drain()
+                .map(|(_, pending)| pending)
+                .collect::<Vec<_>>()
         };
         for pending in pending {
-            let _ = pending
-                .sender
-                .send(Err(OAuthError::Message("OAuth callback server closed".to_string())));
+            let _ = pending.sender.send(Err(OAuthError::Message(
+                "OAuth callback server closed".to_string(),
+            )));
         }
     }
 }
@@ -248,7 +262,13 @@ async fn handle_connection(
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or("/");
     if method != "GET" {
-        respond(&mut stream, 405, &OAuthCallbackPage::failure("Method not allowed", None), render_page).await;
+        respond(
+            &mut stream,
+            405,
+            &OAuthCallbackPage::failure("Method not allowed", None),
+            render_page,
+        )
+        .await;
         return;
     }
     let url = match Url::parse(redirect_url).and_then(|base| base.join(target)) {
@@ -265,7 +285,13 @@ async fn handle_connection(
         }
     };
     if !paths.iter().any(|path| path == url.path()) {
-        respond(&mut stream, 404, &OAuthCallbackPage::failure("Not found", None), render_page).await;
+        respond(
+            &mut stream,
+            404,
+            &OAuthCallbackPage::failure("Not found", None),
+            render_page,
+        )
+        .await;
         return;
     }
     let params: HashMap<String, String> = url.query_pairs().into_owned().collect();

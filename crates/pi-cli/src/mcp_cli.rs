@@ -319,7 +319,10 @@ async fn cmd_login(args: &[String], cwd: &str, agent_dir: &str) -> i32 {
                 match args.get(index).and_then(|value| value.parse::<u64>().ok()) {
                     Some(seconds) if seconds > 0 => timeout_secs = seconds,
                     _ => {
-                        eprintln!("{} --timeout must be a positive number of seconds", "Error:".red().bold());
+                        eprintln!(
+                            "{} --timeout must be a positive number of seconds",
+                            "Error:".red().bold()
+                        );
                         return 1;
                     }
                 }
@@ -333,7 +336,10 @@ async fn cmd_login(args: &[String], cwd: &str, agent_dir: &str) -> i32 {
         index += 1;
     }
     let Some(name) = name else {
-        eprintln!("{} Usage: pi-rs mcp login <server> [--timeout <seconds>]", "Error:".red().bold());
+        eprintln!(
+            "{} Usage: pi-rs mcp login <server> [--timeout <seconds>]",
+            "Error:".red().bold()
+        );
         return 1;
     };
     let loaded = mcp_config::load_mcp_config(cwd, agent_dir);
@@ -348,8 +354,16 @@ async fn cmd_login(args: &[String], cwd: &str, agent_dir: &str) -> i32 {
         );
         return 1;
     }
-    let Some(url) = server.config.url.as_deref().and_then(|url| Url::parse(url).ok()) else {
-        eprintln!("{} MCP server \"{name}\" has an invalid URL", "Error:".red().bold());
+    let Some(url) = server
+        .config
+        .url
+        .as_deref()
+        .and_then(|url| Url::parse(url).ok())
+    else {
+        eprintln!(
+            "{} MCP server \"{name}\" has an invalid URL",
+            "Error:".red().bold()
+        );
         return 1;
     };
     let settings = match McpOAuthSettings::from_config(server.config.oauth.as_ref(), &name) {
@@ -463,8 +477,16 @@ fn cmd_logout(args: &[String], cwd: &str, agent_dir: &str) -> i32 {
         eprintln!("{} No MCP server named \"{name}\"", "Error:".red().bold());
         return 1;
     };
-    let Some(url) = server.config.url.as_deref().and_then(|url| Url::parse(url).ok()) else {
-        eprintln!("{} MCP server \"{name}\" has an invalid URL", "Error:".red().bold());
+    let Some(url) = server
+        .config
+        .url
+        .as_deref()
+        .and_then(|url| Url::parse(url).ok())
+    else {
+        eprintln!(
+            "{} MCP server \"{name}\" has an invalid URL",
+            "Error:".red().bold()
+        );
         return 1;
     };
     let store = McpOAuthCredentialStore::new(Path::new(agent_dir)).for_server(name, url.as_str());

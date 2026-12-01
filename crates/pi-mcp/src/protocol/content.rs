@@ -241,7 +241,9 @@ where
 fn block_to_llm_content(block: &ContentBlock) -> LlmContent {
     match block {
         ContentBlock::Text { text, .. } => LlmContent::Text { text: text.clone() },
-        ContentBlock::Image { data, mime_type, .. } => LlmContent::Image {
+        ContentBlock::Image {
+            data, mime_type, ..
+        } => LlmContent::Image {
             data: data.clone(),
             mime_type: mime_type.clone(),
         },
@@ -265,10 +267,7 @@ fn block_to_llm_content(block: &ContentBlock) -> LlmContent {
                 }
             } else {
                 LlmContent::Text {
-                    text: format!(
-                        "[binary resource {} ({mime_type}) omitted]",
-                        resource.uri()
-                    ),
+                    text: format!("[binary resource {} ({mime_type}) omitted]", resource.uri()),
                 }
             }
         }
@@ -282,15 +281,12 @@ fn block_to_llm_content(block: &ContentBlock) -> LlmContent {
 /// text placeholder. A result without content blocks but with
 /// `structuredContent` becomes its pretty-printed JSON.
 pub fn to_llm_content(result: &CallToolResult) -> Vec<LlmContent> {
-    let mut content: Vec<LlmContent> = result
-        .content
-        .iter()
-        .map(block_to_llm_content)
-        .collect();
+    let mut content: Vec<LlmContent> = result.content.iter().map(block_to_llm_content).collect();
     if content.is_empty() {
         if let Some(structured) = &result.structured_content {
             content.push(LlmContent::Text {
-                text: serde_json::to_string_pretty(structured).unwrap_or_else(|_| "null".to_string()),
+                text: serde_json::to_string_pretty(structured)
+                    .unwrap_or_else(|_| "null".to_string()),
             });
         }
     }

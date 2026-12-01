@@ -202,8 +202,7 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 // `@file` or another flag (v0.87.1).
                 if i + 1 < args.len() {
                     let next = &args[i + 1];
-                    if !next.starts_with('@')
-                        && (!next.starts_with('-') || next.starts_with("---"))
+                    if !next.starts_with('@') && (!next.starts_with('-') || next.starts_with("---"))
                     {
                         result.messages.push(next.clone());
                         i += 1;

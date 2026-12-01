@@ -213,12 +213,8 @@ where
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     match value {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Number(n)) if n.as_u64() == Some(0) => {
-            Ok(Some(OutputPad::Zero))
-        }
-        Some(serde_json::Value::Number(n)) if n.as_u64() == Some(1) => {
-            Ok(Some(OutputPad::One))
-        }
+        Some(serde_json::Value::Number(n)) if n.as_u64() == Some(0) => Ok(Some(OutputPad::Zero)),
+        Some(serde_json::Value::Number(n)) if n.as_u64() == Some(1) => Ok(Some(OutputPad::One)),
         Some(serde_json::Value::String(s)) if s == "0" => Ok(Some(OutputPad::Zero)),
         Some(serde_json::Value::String(s)) if s == "1" => Ok(Some(OutputPad::One)),
         _ => Err(serde::de::Error::custom("outputPad must be 0 or 1")),

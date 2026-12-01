@@ -808,10 +808,7 @@ fn serialize_conversation(messages: &[Message]) -> String {
                     ));
                 }
                 if !tool_calls.is_empty() {
-                    parts.push(format!(
-                        "[Assistant tool calls]: {}",
-                        tool_calls.join("; ")
-                    ));
+                    parts.push(format!("[Assistant tool calls]: {}", tool_calls.join("; ")));
                 }
             }
             Message::ToolResult { content, .. } => {

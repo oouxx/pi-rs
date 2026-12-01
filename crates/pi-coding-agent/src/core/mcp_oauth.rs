@@ -11,12 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use fs2::FileExt;
 use pi_mcp::auth::{AuthProvider, UnauthorizedContext};
-use pi_mcp::oauth::{
-    adapt_oauth_provider, authorize_mcp, parse_www_authenticate,
-    McpOAuthProvider, McpOAuthProviderOptions, McpOAuthState, McpOAuthStateStore,
-    OAuthClientMetadata, OAuthClientProvider, OAuthFlowOptions, OAuthFlowResult,
-};
 pub use pi_mcp::oauth::OAuthError;
+use pi_mcp::oauth::{
+    adapt_oauth_provider, authorize_mcp, parse_www_authenticate, McpOAuthProvider,
+    McpOAuthProviderOptions, McpOAuthState, McpOAuthStateStore, OAuthClientMetadata,
+    OAuthClientProvider, OAuthFlowOptions, OAuthFlowResult,
+};
 use pi_mcp::{McpError, Result as McpResult};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
@@ -127,7 +127,10 @@ impl McpOAuthServerStore {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
         }
-        let text = format!("{}\n", serde_json::to_string_pretty(states).unwrap_or_default());
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(states).unwrap_or_default()
+        );
         let temp = self.state.path.with_extension("json.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -146,10 +149,7 @@ impl McpOAuthServerStore {
     }
 
     /// Run `work` while no other process refreshes this server's tokens.
-    pub async fn with_refresh_lock<T: Send>(
-        &self,
-        work: impl Future<Output = T> + Send,
-    ) -> T {
+    pub async fn with_refresh_lock<T: Send>(&self, work: impl Future<Output = T> + Send) -> T {
         let _process = self.state.process_lock.lock().await;
         let lock_path = self.state.lock_path.clone();
         let file = tokio::task::spawn_blocking(move || {
@@ -333,7 +333,9 @@ impl McpAuthProvider {
             .with_refresh_lock(async {
                 let state = self.store.load().await;
                 if stale_token.is_some()
-                    && state.as_ref().and_then(|state| state.tokens.as_ref())
+                    && state
+                        .as_ref()
+                        .and_then(|state| state.tokens.as_ref())
                         .map(|tokens| &tokens.access_token)
                         != stale_token.as_ref()
                 {
@@ -400,7 +402,12 @@ impl AuthProvider for McpAuthProvider {
         let expired = state
             .tokens_expire_at
             .is_some_and(|expires_at| expires_at - REFRESH_SKEW_MS <= now_millis());
-        if expired && state.tokens.as_ref().is_some_and(|tokens| tokens.refresh_token.is_some()) {
+        if expired
+            && state
+                .tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.refresh_token.is_some())
+        {
             let _ = self.refresh(Some(token.clone()), None, None, false).await;
             return self
                 .store
@@ -464,9 +471,7 @@ pub fn create_mcp_auth_provider(
 
 /// Whether a server uses OAuth: HTTP without an Authorization header and
 /// without `auth.provider`.
-pub fn server_uses_oauth(
-    config: &crate::core::mcp_servers::McpServerConfig,
-) -> bool {
+pub fn server_uses_oauth(config: &crate::core::mcp_servers::McpServerConfig) -> bool {
     if config.url.is_none() || config.auth.is_some() {
         return false;
     }
@@ -495,8 +500,11 @@ pub struct McpSignInPrompt {
     /// Show the authorization URL and open it in a browser.
     pub show_authorization_url: Arc<dyn Fn(Url) + Send + Sync>,
     /// Ask for the redirect URL from the browser address bar.
-    pub prompt_for_redirect_url:
-        Arc<dyn Fn(CancellationToken) -> futures::future::BoxFuture<'static, Option<String>> + Send + Sync>,
+    pub prompt_for_redirect_url: Arc<
+        dyn Fn(CancellationToken) -> futures::future::BoxFuture<'static, Option<String>>
+            + Send
+            + Sync,
+    >,
 }
 
 impl std::fmt::Debug for McpSignInPrompt {
@@ -537,8 +545,11 @@ fn response_from_redirect_url(
     state: &str,
     redirect_url: &Url,
 ) -> Result<(String, Option<String>), OAuthError> {
-    let url = Url::parse(input.trim())
-        .map_err(|_| OAuthError::Message("Expected the full redirect URL from the browser address bar".to_string()))?;
+    let url = Url::parse(input.trim()).map_err(|_| {
+        OAuthError::Message(
+            "Expected the full redirect URL from the browser address bar".to_string(),
+        )
+    })?;
     if url.origin() != redirect_url.origin() || url.path() != redirect_url.path() {
         return Err(OAuthError::Message(
             "The redirect URL does not match this sign-in's redirect URI".to_string(),
@@ -558,10 +569,9 @@ fn response_from_redirect_url(
             "The redirect URL belongs to a different sign-in".to_string(),
         ));
     }
-    let code = params
-        .get("code")
-        .cloned()
-        .ok_or_else(|| OAuthError::Message("The redirect URL does not contain an authorization code".to_string()))?;
+    let code = params.get("code").cloned().ok_or_else(|| {
+        OAuthError::Message("The redirect URL does not contain an authorization code".to_string())
+    })?;
     Ok((code, params.get("iss").cloned()))
 }
 
@@ -620,13 +630,15 @@ pub async fn sign_in_mcp_server(
             })
         },
     }));
-    let step_up = challenge.and_then(|challenge| challenge.error.as_deref()) == Some("insufficient_scope");
+    let step_up =
+        challenge.and_then(|challenge| challenge.error.as_deref()) == Some("insufficient_scope");
     let flow = OAuthFlowOptions {
         server_url: server_url.clone(),
         authorization_code: None,
         iss: None,
         scope: settings.scope.clone(),
-        resource_metadata_url: challenge.and_then(|challenge| challenge.resource_metadata_url.clone()),
+        resource_metadata_url: challenge
+            .and_then(|challenge| challenge.resource_metadata_url.clone()),
         authorization_server_metadata_url: settings
             .auth_server_metadata_url
             .as_deref()
@@ -645,15 +657,12 @@ pub async fn sign_in_mcp_server(
             OAuthFlowResult::Authorized => return Ok(()),
             OAuthFlowResult::Redirect => {}
         }
-        let authorization_url = authorization_url
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| OAuthError::Message("OAuth flow did not produce an authorization URL".to_string()))?;
-        let state = provider
-            .state()
-            .await
-            .ok_or_else(|| OAuthError::Message("OAuth provider did not produce a state".to_string()))?;
+        let authorization_url = authorization_url.lock().await.clone().ok_or_else(|| {
+            OAuthError::Message("OAuth flow did not produce an authorization URL".to_string())
+        })?;
+        let state = provider.state().await.ok_or_else(|| {
+            OAuthError::Message("OAuth provider did not produce a state".to_string())
+        })?;
         let authorization_redirect = authorization_url
             .query_pairs()
             .find(|(key, _)| key == "redirect_uri")
@@ -663,9 +672,7 @@ pub async fn sign_in_mcp_server(
         (prompt.show_authorization_url)(authorization_url);
         let path = authorization_redirect.path().to_string();
         let browser = callback.wait_for_callback(&state, Some(&path));
-        let pasted = (prompt.prompt_for_redirect_url)(
-            cancel.clone().unwrap_or_default(),
-        );
+        let pasted = (prompt.prompt_for_redirect_url)(cancel.clone().unwrap_or_default());
         let (code, iss) = tokio::select! {
             result = browser => {
                 let callback = result.map_err(|error| OAuthError::Message(error.to_string()))?;

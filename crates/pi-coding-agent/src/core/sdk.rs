@@ -920,10 +920,7 @@ pub async fn create_agent_session(
                     scope: crate::core::mcp_servers::McpScope::Extension,
                     override_path: None,
                 }),
-                Err(error) => errors.push(format!(
-                    "{}: {error}",
-                    registration.source_info.path
-                )),
+                Err(error) => errors.push(format!("{}: {error}", registration.source_info.path)),
             }
         }
         let tools = options.custom_tools.take().unwrap_or_default();
@@ -933,7 +930,11 @@ pub async fn create_agent_session(
             std::sync::Arc::new(move |provider: &str| {
                 mcp_model_registry.get_api_key_for_provider(provider)
             });
-        for server in loaded.servers.iter().filter(|server| server.config.is_enabled()) {
+        for server in loaded
+            .servers
+            .iter()
+            .filter(|server| server.config.is_enabled())
+        {
             let connection =
                 crate::core::mcp_runtime::McpServerConnection::with_agent_dir_and_token_provider(
                     server.clone(),
@@ -960,8 +961,7 @@ pub async fn create_agent_session(
         )
     };
     #[cfg(not(feature = "mcp"))]
-    let (custom_tools, mcp_section, mcp_connections) =
-        (options.custom_tools, None, Vec::new());
+    let (custom_tools, mcp_section, mcp_connections) = (options.custom_tools, None, Vec::new());
 
     let session_options = AgentSessionConfig {
         cwd: cwd.clone(),
@@ -1122,7 +1122,10 @@ pub(crate) fn mcp_config_has_indirect(config: &crate::core::mcp_servers::McpServ
         )
     };
     is_indirect(config.exposure())
-        || config.tool_exposure.values().any(|exposure| is_indirect(*exposure))
+        || config
+            .tool_exposure
+            .values()
+            .any(|exposure| is_indirect(*exposure))
 }
 
 #[cfg(feature = "mcp")]
@@ -1131,7 +1134,10 @@ pub(crate) fn widest_mcp_exposure(
 ) -> crate::core::mcp_servers::McpExposure {
     use crate::core::mcp_servers::McpExposure;
     let mut exposure = McpExposure::Deferred;
-    for connection in connections.iter().filter(|connection| connection.has_resources()) {
+    for connection in connections
+        .iter()
+        .filter(|connection| connection.has_resources())
+    {
         match connection.entry().config.exposure() {
             McpExposure::Direct => return McpExposure::Direct,
             McpExposure::Codemode => exposure = McpExposure::Codemode,
@@ -1147,9 +1153,7 @@ pub(crate) async fn load_mcp_connection(
     connection: crate::core::mcp_runtime::McpServerConnection,
     manager: std::sync::Arc<crate::core::runtime_tools::RuntimeToolManager>,
     taken: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    all_connections: std::sync::Arc<
-        Vec<crate::core::mcp_runtime::McpServerConnection>,
-    >,
+    all_connections: std::sync::Arc<Vec<crate::core::mcp_runtime::McpServerConnection>>,
     resource_tools: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
@@ -1177,7 +1181,10 @@ pub(crate) async fn load_mcp_connection(
             assigned.insert(name.clone());
             let exposure = config.tool_exposure(&tool.name);
             definitions.push(crate::core::mcp_tools::create_mcp_tool_definition(
-                &connection, &tool, name, exposure,
+                &connection,
+                &tool,
+                name,
+                exposure,
             ));
         }
         definitions
@@ -1185,11 +1192,10 @@ pub(crate) async fn load_mcp_connection(
     manager.register(definitions).await;
     if connection.has_resources() && !resource_tools.swap(true, Ordering::SeqCst) {
         let exposure = widest_mcp_exposure(&all_connections);
-        let definitions =
-            crate::core::mcp_resources::create_mcp_resource_tool_definitions(
-                Arc::clone(&all_connections),
-                exposure,
-            );
+        let definitions = crate::core::mcp_resources::create_mcp_resource_tool_definitions(
+            Arc::clone(&all_connections),
+            exposure,
+        );
         manager.register(definitions).await;
     }
     let weak = connection.downgrade();
@@ -1205,18 +1211,19 @@ pub(crate) async fn load_mcp_connection(
         let server_name = server_name.clone();
         let config = config.clone();
         tokio::spawn(async move {
-            let Some(connection) =
-                crate::core::mcp_runtime::McpServerConnection::upgrade(&weak)
+            let Some(connection) = crate::core::mcp_runtime::McpServerConnection::upgrade(&weak)
             else {
                 return;
             };
             let mut definitions = Vec::new();
             let mut new_names = std::collections::HashSet::new();
             let removed = {
-                let mut taken =
-                    taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut previous =
-                    previous.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut taken = taken
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut previous = previous
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for name in previous.iter() {
                     taken.remove(name);
                 }
@@ -1229,14 +1236,14 @@ pub(crate) async fn load_mcp_connection(
                     taken.insert(name.clone());
                     new_names.insert(name.clone());
                     let exposure = config.tool_exposure(&tool.name);
-                    definitions.push(
-                        crate::core::mcp_tools::create_mcp_tool_definition(
-                            &connection, tool, name, exposure,
-                        ),
-                    );
+                    definitions.push(crate::core::mcp_tools::create_mcp_tool_definition(
+                        &connection,
+                        tool,
+                        name,
+                        exposure,
+                    ));
                 }
-                let removed: Vec<String> =
-                    previous.difference(&new_names).cloned().collect();
+                let removed: Vec<String> = previous.difference(&new_names).cloned().collect();
                 *previous = new_names;
                 removed
             };
@@ -1803,6 +1810,8 @@ done
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(registered, "new MCP tool was not registered dynamically");
-        assert!(session.get_tool_definition("mcp__changing__extra").is_some());
+        assert!(session
+            .get_tool_definition("mcp__changing__extra")
+            .is_some());
     }
 }

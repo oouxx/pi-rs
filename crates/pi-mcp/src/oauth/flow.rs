@@ -235,12 +235,16 @@ fn select_client_auth_method(
         };
     }
     if information.client_secret.is_some()
-        && supported.iter().any(|method| method == "client_secret_basic")
+        && supported
+            .iter()
+            .any(|method| method == "client_secret_basic")
     {
         return ClientAuthMethod::Basic;
     }
     if information.client_secret.is_some()
-        && supported.iter().any(|method| method == "client_secret_post")
+        && supported
+            .iter()
+            .any(|method| method == "client_secret_post")
     {
         return ClientAuthMethod::Post;
     }
@@ -306,7 +310,11 @@ pub fn start_authorization(
     resource: Option<&str>,
 ) -> std::result::Result<(Url, String), OAuthError> {
     if let Some(metadata) = metadata {
-        if !metadata.response_types_supported.iter().any(|value| value == "code") {
+        if !metadata
+            .response_types_supported
+            .iter()
+            .any(|value| value == "code")
+        {
             return Err(OAuthError::Message(
                 "Authorization server does not support authorization codes".to_string(),
             ));
@@ -346,7 +354,11 @@ pub fn start_authorization(
         if let Some(scope) = scope {
             query.append_pair("scope", scope);
         }
-        if scope.is_some_and(|scope| scope.split_whitespace().any(|value| value == "offline_access")) {
+        if scope.is_some_and(|scope| {
+            scope
+                .split_whitespace()
+                .any(|value| value == "offline_access")
+        }) {
             query.append_pair("prompt", "consent");
         }
         if let Some(resource) = resource {
@@ -383,12 +395,7 @@ async fn token_request(
     let mut handled = false;
     if let Some(provider) = &options.provider {
         handled = provider
-            .add_client_authentication(
-                &mut headers,
-                &mut params,
-                &url,
-                options.metadata.as_ref(),
-            )
+            .add_client_authentication(&mut headers, &mut params, &url, options.metadata.as_ref())
             .await?;
     }
     if !handled {
@@ -404,11 +411,7 @@ async fn token_request(
             &mut params,
         )?;
     }
-    let request = options
-        .http
-        .post(url)
-        .headers(headers)
-        .form(&params);
+    let request = options.http.post(url).headers(headers).form(&params);
     let response = match &options.cancel {
         Some(token) => tokio::select! {
             () = token.cancelled() => return Err(OAuthError::Network("aborted".to_string())),
@@ -453,7 +456,10 @@ pub async fn register_client(
     http: &Client,
     cancel: Option<&CancellationToken>,
 ) -> std::result::Result<OAuthClientInformation, OAuthError> {
-    let endpoint = match (metadata, metadata.and_then(|metadata| metadata.registration_endpoint.as_ref())) {
+    let endpoint = match (
+        metadata,
+        metadata.and_then(|metadata| metadata.registration_endpoint.as_ref()),
+    ) {
         (Some(_), None) => {
             return Err(OAuthError::Message(
                 "Authorization server does not support dynamic client registration".to_string(),
@@ -471,7 +477,9 @@ pub async fn register_client(
         if !object.contains_key("application_type") {
             object.insert(
                 "application_type".to_string(),
-                serde_json::Value::String(application_type(&client_metadata.redirect_uris).to_string()),
+                serde_json::Value::String(
+                    application_type(&client_metadata.redirect_uris).to_string(),
+                ),
             );
         }
         if let Some(scope) = scope {
@@ -589,7 +597,9 @@ async fn run_flow(
         skip_issuer_validation: options.skip_issuer_validation,
         cancel: options.cancel.clone(),
     };
-    let discovered = if let Some(cached) = cached.filter(|cached| !cached.authorization_server_url.is_empty()) {
+    let discovered = if let Some(cached) =
+        cached.filter(|cached| !cached.authorization_server_url.is_empty())
+    {
         let metadata = match cached.authorization_server_metadata {
             Some(metadata) => Some(metadata),
             None => {
@@ -654,15 +664,17 @@ async fn run_flow(
         }
     }
     let mut client = stored.or_else(|| {
-        client_document.as_ref().map(|document| OAuthClientInformation {
-            client_id: document.url.clone(),
-            client_secret: None,
-            client_id_issued_at: None,
-            client_secret_expires_at: None,
-            redirect_uris: vec![document.redirect_url.clone()],
-            token_endpoint_auth_method: None,
-            extra: Default::default(),
-        })
+        client_document
+            .as_ref()
+            .map(|document| OAuthClientInformation {
+                client_id: document.url.clone(),
+                client_secret: None,
+                client_id_issued_at: None,
+                client_secret_expires_at: None,
+                redirect_uris: vec![document.redirect_url.clone()],
+                token_endpoint_auth_method: None,
+                extra: Default::default(),
+            })
     });
     if client.is_none() {
         if options.authorization_code.is_some() {
@@ -702,9 +714,9 @@ async fn run_flow(
     if let Some(code) = &options.authorization_code {
         let iss = options.iss.as_deref();
         if (iss.is_some()
-            || metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata.authorization_response_iss_parameter_supported == Some(true)))
+            || metadata.as_ref().is_some_and(|metadata| {
+                metadata.authorization_response_iss_parameter_supported == Some(true)
+            }))
             && iss != metadata.as_ref().map(|metadata| metadata.issuer.as_str())
         {
             return Err(OAuthError::IssuerMismatch {
@@ -721,7 +733,9 @@ async fn run_flow(
             &redirect_url,
         )
         .await?;
-        provider.save_tokens(with_scope(tokens, scope.as_deref())).await;
+        provider
+            .save_tokens(with_scope(tokens, scope.as_deref()))
+            .await;
         return Ok(OAuthFlowResult::Authorized);
     }
 
@@ -732,7 +746,8 @@ async fn run_flow(
     };
     if let Some(existing) = existing.filter(|tokens| tokens.refresh_token.is_some()) {
         let refresh_token = existing.refresh_token.clone().unwrap_or_default();
-        match refresh_authorization(&authorization_server_url, &token_options, &refresh_token).await {
+        match refresh_authorization(&authorization_server_url, &token_options, &refresh_token).await
+        {
             Ok(tokens) => {
                 provider
                     .save_tokens(with_scope(tokens, existing.scope.as_deref()))
@@ -784,7 +799,9 @@ pub async fn authorize_mcp(
                 return run_flow(provider, options).await;
             }
             if error.is_invalid_grant() {
-                provider.invalidate_credentials(InvalidateKind::Tokens).await;
+                provider
+                    .invalidate_credentials(InvalidateKind::Tokens)
+                    .await;
                 return run_flow(provider, options).await;
             }
             Err(error)
@@ -810,14 +827,21 @@ struct OAuthAdapter {
 #[async_trait]
 impl AuthProvider for OAuthAdapter {
     async fn token(&self) -> Option<String> {
-        self.provider.tokens().await.map(|tokens| tokens.access_token)
+        self.provider
+            .tokens()
+            .await
+            .map(|tokens| tokens.access_token)
     }
 
     async fn on_unauthorized(&self, context: UnauthorizedContext) -> Result<()> {
         let challenge = parse_www_authenticate(context.www_authenticate.as_deref());
         let insufficient_scope = challenge.error.as_deref() == Some("insufficient_scope");
         if !insufficient_scope && context.token.is_some() {
-            let current = self.provider.tokens().await.map(|tokens| tokens.access_token);
+            let current = self
+                .provider
+                .tokens()
+                .await
+                .map(|tokens| tokens.access_token);
             if current.is_some() && current != context.token {
                 return Ok(());
             }
@@ -891,9 +915,9 @@ impl AuthProvider for OAuthAdapter {
                 skip_refresh: insufficient_scope,
             };
             match authorize_mcp(&self.provider, &options).await {
-                Ok(OAuthFlowResult::Redirect) => Err(McpError::OAuth(Box::new(
-                    OAuthError::AuthorizationRequired,
-                ))),
+                Ok(OAuthFlowResult::Redirect) => {
+                    Err(McpError::OAuth(Box::new(OAuthError::AuthorizationRequired)))
+                }
                 Ok(OAuthFlowResult::Authorized) => Ok(()),
                 Err(error) => Err(McpError::OAuth(Box::new(error))),
             }

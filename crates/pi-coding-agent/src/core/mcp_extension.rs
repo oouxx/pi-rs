@@ -11,14 +11,13 @@ use pi_extension_api::hook::{CommandRegistration, CommandRegistry, HookHandler};
 use pi_extension_api::ExtensionContext;
 use serde_json::json;
 
-use crate::core::mcp_config::{self, LoadedServer, McpServerConfigPatch, McpScope};
-use crate::core::mcp_oauth::{
-    self, McpOAuthCredentialStore, McpOAuthSettings, McpSignInPrompt,
-};
+use crate::core::mcp_config::{self, LoadedServer, McpScope, McpServerConfigPatch};
+use crate::core::mcp_oauth::{self, McpOAuthCredentialStore, McpOAuthSettings, McpSignInPrompt};
 use crate::core::mcp_runtime::McpServerConnection;
 use crate::core::mcp_servers::McpExposure;
 
-const USAGE: &str = "Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]";
+const USAGE: &str =
+    "Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]";
 
 /// The built-in MCP command extension.
 #[derive(Debug, Default)]
@@ -145,13 +144,23 @@ async fn manage(ctx: &ExtensionContext) {
     loop {
         let loaded = mcp_config::load_mcp_config(&cwd, &agent_dir);
         if !loaded.errors.is_empty() {
-            notify(ctx, &format!("MCP config errors:\n{}", loaded.errors.join("\n")));
+            notify(
+                ctx,
+                &format!("MCP config errors:\n{}", loaded.errors.join("\n")),
+            );
         }
         if loaded.servers.is_empty() {
-            notify(ctx, "No MCP servers configured. Add them to mcp.json or .pi-rs/mcp.json.");
+            notify(
+                ctx,
+                "No MCP servers configured. Add them to mcp.json or .pi-rs/mcp.json.",
+            );
             return;
         }
-        let names: Vec<String> = loaded.servers.iter().map(|server| server.name.clone()).collect();
+        let names: Vec<String> = loaded
+            .servers
+            .iter()
+            .map(|server| server.name.clone())
+            .collect();
         let Some(name) = (ctx.ui.select)("MCP server", &names, None).await else {
             return;
         };
@@ -186,7 +195,10 @@ async fn manage(ctx: &ExtensionContext) {
         };
         match action.as_str() {
             "Sign in" => match sign_in(ctx, &server, &cwd, &agent_dir).await {
-                Ok(()) => notify(ctx, &format!("Signed in to MCP server \"{}\".", server.name)),
+                Ok(()) => notify(
+                    ctx,
+                    &format!("Signed in to MCP server \"{}\".", server.name),
+                ),
                 Err(error) => notify(ctx, &error),
             },
             "Sign out" => {
@@ -290,7 +302,10 @@ async fn login_command(ctx: &ExtensionContext, name: Option<&str>) -> bool {
         return true;
     };
     match sign_in(ctx, &server, &cwd, &agent_dir).await {
-        Ok(()) => notify(ctx, &format!("Signed in to MCP server \"{}\".", server.name)),
+        Ok(()) => notify(
+            ctx,
+            &format!("Signed in to MCP server \"{}\".", server.name),
+        ),
         Err(error) => notify(ctx, &error),
     }
     true
@@ -322,7 +337,10 @@ async fn logout_command(ctx: &ExtensionContext, name: Option<&str>) {
         return;
     };
     let Ok(url) = server_url(&server) else {
-        notify(ctx, &format!("MCP server \"{}\" has no valid URL.", server.name));
+        notify(
+            ctx,
+            &format!("MCP server \"{}\" has no valid URL.", server.name),
+        );
         return;
     };
     let store = McpOAuthCredentialStore::new(std::path::Path::new(&agent_dir))
@@ -391,8 +409,9 @@ impl HookHandler for McpExtension {
         commands.register(
             "mcp",
             CommandRegistration {
-                description: "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure"
-                    .to_string(),
+                description:
+                    "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure"
+                        .to_string(),
                 execute: Arc::new(|args, ctx| {
                     let ctx = ctx.cloned();
                     Box::pin(async move {

@@ -107,7 +107,11 @@ impl McpError {
 
     /// `-32600`, used for malformed messages and invalid results.
     pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self::json_rpc(crate::protocol::jsonrpc::JSON_RPC_ERROR_CODES.invalid_request, message, None)
+        Self::json_rpc(
+            crate::protocol::jsonrpc::JSON_RPC_ERROR_CODES.invalid_request,
+            message,
+            None,
+        )
     }
 
     /// Whether this is a JSON-RPC `method not found` error.

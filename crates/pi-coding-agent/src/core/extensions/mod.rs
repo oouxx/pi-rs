@@ -98,8 +98,7 @@ pub fn builtin_extension_registry(
     if is_enabled("web_search") {
         reg.register(
             Box::new(pi_extensions::web_search::WebSearchExtension::from_configs(
-                web_search,
-                web_fetch,
+                web_search, web_fetch,
             )),
             create_builtin_source_info("web_search"),
         );
@@ -120,8 +119,9 @@ mod tests {
             .iter()
             .map(|id| ((*id).to_string(), true))
             .collect();
-        let reg = builtin_extension_registry(true, &enabled, &Default::default(), &Default::default())
-            .expect("registry");
+        let reg =
+            builtin_extension_registry(true, &enabled, &Default::default(), &Default::default())
+                .expect("registry");
         let tools: Vec<&str> = reg.tools().iter().map(|t| t.name.as_str()).collect();
         for name in ["subagent", "web_search", "web_fetch"] {
             assert!(tools.contains(&name), "missing tool {name}: {tools:?}");

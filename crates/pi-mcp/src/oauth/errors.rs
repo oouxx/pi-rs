@@ -14,7 +14,11 @@ pub enum OAuthError {
         error_uri: Option<String>,
     },
     /// The discovered issuer does not match the authorization server URL.
-    #[error("OAuth issuer mismatch: expected {}, received {}", format_issuer(expected), format_issuer(received))]
+    #[error(
+        "OAuth issuer mismatch: expected {}, received {}",
+        format_issuer(expected),
+        format_issuer(received)
+    )]
     IssuerMismatch {
         /// Expected issuer.
         expected: Option<String>,
@@ -58,7 +62,11 @@ fn format_issuer(issuer: &Option<String>) -> String {
 
 impl OAuthError {
     /// Build an OAuth error response.
-    pub fn oauth(code: impl Into<String>, message: impl Into<String>, error_uri: Option<String>) -> Self {
+    pub fn oauth(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        error_uri: Option<String>,
+    ) -> Self {
         Self::OAuth {
             code: code.into(),
             message: message.into(),

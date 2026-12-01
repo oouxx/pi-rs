@@ -133,7 +133,12 @@ impl TransportEvents {
         let listeners = self
             .message_listeners
             .read()
-            .map(|listeners| listeners.iter().map(|(_, listener)| Arc::clone(listener)).collect::<Vec<_>>())
+            .map(|listeners| {
+                listeners
+                    .iter()
+                    .map(|(_, listener)| Arc::clone(listener))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         for listener in listeners {
             listener(message.clone());
@@ -145,7 +150,12 @@ impl TransportEvents {
         let listeners = self
             .error_listeners
             .read()
-            .map(|listeners| listeners.iter().map(|(_, listener)| Arc::clone(listener)).collect::<Vec<_>>())
+            .map(|listeners| {
+                listeners
+                    .iter()
+                    .map(|(_, listener)| Arc::clone(listener))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         for listener in listeners {
             listener(error);
@@ -160,7 +170,12 @@ impl TransportEvents {
         let listeners = self
             .close_listeners
             .read()
-            .map(|listeners| listeners.iter().map(|(_, listener)| Arc::clone(listener)).collect::<Vec<_>>())
+            .map(|listeners| {
+                listeners
+                    .iter()
+                    .map(|(_, listener)| Arc::clone(listener))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         for listener in listeners {
             listener();
@@ -180,7 +195,9 @@ pub struct McpTransportSendOptions {
 impl McpTransportSendOptions {
     /// Whether dispatch should be skipped.
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 }
 

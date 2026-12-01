@@ -38,7 +38,9 @@ pub fn format_mcp_log_message(server: &str, params: Option<&serde_json::Value>) 
         .filter(|logger| !logger.is_empty())
         .map(|logger| format!(" {logger}:"))
         .unwrap_or_default();
-    let text = format_data(message.get("data")).replace("\r\n", "\n").replace('\n', "\n    ");
+    let text = format_data(message.get("data"))
+        .replace("\r\n", "\n")
+        .replace('\n', "\n    ");
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     format!("{timestamp} [{server}] {level}{logger} {text}\n")
 }
@@ -73,7 +75,9 @@ impl McpServerLog {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        let size = std::fs::metadata(&self.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         if size > MAX_LOG_BYTES {
             let rotated = self.path.with_extension("log.1");
             let _ = std::fs::rename(&self.path, rotated);

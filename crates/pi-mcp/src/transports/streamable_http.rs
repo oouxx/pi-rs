@@ -11,9 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE,
-};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, Response, StatusCode};
 use tokio_util::sync::CancellationToken;
 
@@ -189,10 +187,12 @@ impl StreamableHttpTransport {
     fn build_headers(&self, extra: Option<&HeaderMap>, token: Option<&str>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         for (name, value) in &self.inner.options.headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|error| McpError::Transport(format!("invalid header name '{name}': {error}")))?;
-            let header_value = HeaderValue::from_str(value)
-                .map_err(|error| McpError::Transport(format!("invalid header value for '{name}': {error}")))?;
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                McpError::Transport(format!("invalid header name '{name}': {error}"))
+            })?;
+            let header_value = HeaderValue::from_str(value).map_err(|error| {
+                McpError::Transport(format!("invalid header value for '{name}': {error}"))
+            })?;
             headers.insert(header_name, header_value);
         }
         if let Some(extra) = extra {
@@ -316,10 +316,7 @@ impl StreamableHttpTransport {
         let text = body.trim();
         // v1.5.0 measures/slices UTF-16 code units (`text.length`/`slice`).
         let snippet = if utf16_len(text) > ERROR_MESSAGE_BODY_CHARS {
-            format!(
-                "{}...",
-                truncate_utf16(text, ERROR_MESSAGE_BODY_CHARS - 3)
-            )
+            format!("{}...", truncate_utf16(text, ERROR_MESSAGE_BODY_CHARS - 3))
         } else {
             text.to_string()
         };
@@ -389,11 +386,7 @@ impl StreamableHttpTransport {
         Ok(())
     }
 
-    async fn consume_response_stream(
-        self: Arc<Self>,
-        stream: ByteStream,
-        request_id: JsonRpcId,
-    ) {
+    async fn consume_response_stream(self: Arc<Self>, stream: ByteStream, request_id: JsonRpcId) {
         let mut cursor = StreamCursor::default();
         let answered = Arc::new(AtomicBool::new(false));
         let answered_flag = Arc::clone(&answered);
@@ -421,7 +414,10 @@ impl StreamableHttpTransport {
             if answered.load(Ordering::SeqCst) || self.is_closed() {
                 return;
             }
-            if failure.as_ref().is_some_and(|error| !self.is_retryable(error)) {
+            if failure
+                .as_ref()
+                .is_some_and(|error| !self.is_retryable(error))
+            {
                 break;
             }
             if cursor.last_event_id.is_none() || attempt >= self.max_retries() {
@@ -431,7 +427,10 @@ impl StreamableHttpTransport {
                 attempt = 0;
             }
             cursor.received = false;
-            if !self.sleep(self.reconnect_delay(attempt, cursor.retry_ms)).await {
+            if !self
+                .sleep(self.reconnect_delay(attempt, cursor.retry_ms))
+                .await
+            {
                 return;
             }
             attempt += 1;
@@ -630,7 +629,9 @@ impl McpTransport for StreamableHttpTransport {
         }
         if self.is_closed() {
             self.inner.started.store(false, Ordering::SeqCst);
-            return Err(McpError::ConnectionClosed("MCP connection closed".to_string()));
+            return Err(McpError::ConnectionClosed(
+                "MCP connection closed".to_string(),
+            ));
         }
         Ok(())
     }
@@ -645,7 +646,9 @@ impl McpTransport for StreamableHttpTransport {
 
     async fn send(&self, message: JsonRpcMessage, options: McpTransportSendOptions) -> Result<()> {
         if !self.inner.started.load(Ordering::SeqCst) || self.is_closed() {
-            return Err(McpError::ConnectionClosed("MCP connection closed".to_string()));
+            return Err(McpError::ConnectionClosed(
+                "MCP connection closed".to_string(),
+            ));
         }
         let is_request = matches!(message, JsonRpcMessage::Request(_));
         let request_id = match &message {
@@ -721,7 +724,9 @@ impl McpTransport for StreamableHttpTransport {
                     value => vec![value],
                 };
                 for value in values {
-                    self.inner.events.emit_message(parse_json_rpc_message(value)?);
+                    self.inner
+                        .events
+                        .emit_message(parse_json_rpc_message(value)?);
                 }
             }
             Some("text/event-stream") => {
@@ -871,7 +876,11 @@ impl SseParser {
         Ok(())
     }
 
-    fn process_line(&mut self, line: &str, on_event: &mut (dyn FnMut(SseEvent) + Send)) -> Result<()> {
+    fn process_line(
+        &mut self,
+        line: &str,
+        on_event: &mut (dyn FnMut(SseEvent) + Send),
+    ) -> Result<()> {
         if line.is_empty() {
             self.dispatch(on_event);
             return Ok(());

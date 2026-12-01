@@ -121,7 +121,11 @@ pub enum JsonRpcMessage {
 
 impl JsonRpcMessage {
     /// Build a request.
-    pub fn request(id: impl Into<JsonRpcId>, method: impl Into<String>, params: Option<Value>) -> Self {
+    pub fn request(
+        id: impl Into<JsonRpcId>,
+        method: impl Into<String>,
+        params: Option<Value>,
+    ) -> Self {
         Self::Request(JsonRpcRequest {
             id: id.into(),
             method: method.into(),
@@ -173,7 +177,10 @@ impl JsonRpcMessage {
         object.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
         match self {
             Self::Request(request) => {
-                object.insert("id".to_string(), serde_json::to_value(&request.id).unwrap_or(Value::Null));
+                object.insert(
+                    "id".to_string(),
+                    serde_json::to_value(&request.id).unwrap_or(Value::Null),
+                );
                 object.insert("method".to_string(), Value::String(request.method.clone()));
                 if let Some(params) = &request.params {
                     object.insert("params".to_string(), params.clone());
@@ -189,11 +196,17 @@ impl JsonRpcMessage {
                 }
             }
             Self::Response(JsonRpcResponse::Success { id, result }) => {
-                object.insert("id".to_string(), serde_json::to_value(id).unwrap_or(Value::Null));
+                object.insert(
+                    "id".to_string(),
+                    serde_json::to_value(id).unwrap_or(Value::Null),
+                );
                 object.insert("result".to_string(), result.clone());
             }
             Self::Response(JsonRpcResponse::Error { id, error }) => {
-                object.insert("id".to_string(), serde_json::to_value(id).unwrap_or(Value::Null));
+                object.insert(
+                    "id".to_string(),
+                    serde_json::to_value(id).unwrap_or(Value::Null),
+                );
                 object.insert(
                     "error".to_string(),
                     serde_json::to_value(error).unwrap_or(Value::Null),
@@ -345,15 +358,22 @@ mod tests {
 
     #[test]
     fn notification_has_no_id() {
-        let message =
-            parse_json_rpc_message(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+        let message = parse_json_rpc_message(
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .unwrap();
         assert!(matches!(message, JsonRpcMessage::Notification(_)));
     }
 
     #[test]
     fn response_success_and_error() {
-        let success = parse_json_rpc_message(json!({"jsonrpc": "2.0", "id": "x", "result": {"ok": true}})).unwrap();
-        assert!(matches!(success, JsonRpcMessage::Response(JsonRpcResponse::Success { .. })));
+        let success =
+            parse_json_rpc_message(json!({"jsonrpc": "2.0", "id": "x", "result": {"ok": true}}))
+                .unwrap();
+        assert!(matches!(
+            success,
+            JsonRpcMessage::Response(JsonRpcResponse::Success { .. })
+        ));
 
         let error = parse_json_rpc_message(json!({
             "jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "nope"}

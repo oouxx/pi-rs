@@ -272,17 +272,18 @@ pub fn parse_protected_resource_metadata(
         input.get("resource"),
         "OAuth protected resource metadata resource",
     )?;
-    let authorization_servers = optional_strings(input.get("authorization_servers"), "authorization_servers")?
-        .map(|servers| {
-            servers
-                .into_iter()
-                .map(|server| {
-                    let value = Value::String(server);
-                    safe_url(Some(&value), "authorization server URL")
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?;
+    let authorization_servers =
+        optional_strings(input.get("authorization_servers"), "authorization_servers")?
+            .map(|servers| {
+                servers
+                    .into_iter()
+                    .map(|server| {
+                        let value = Value::String(server);
+                        safe_url(Some(&value), "authorization server URL")
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
     Ok(OAuthProtectedResourceMetadata {
         resource,
         authorization_servers,
@@ -296,9 +297,11 @@ pub fn parse_authorization_server_metadata(
     value: &Value,
 ) -> Result<AuthorizationServerMetadata, OAuthError> {
     let input = object(value, "authorization server metadata")?;
-    let response_types =
-        optional_strings(input.get("response_types_supported"), "response_types_supported")?
-            .ok_or_else(|| OAuthError::Message("Invalid response_types_supported".to_string()))?;
+    let response_types = optional_strings(
+        input.get("response_types_supported"),
+        "response_types_supported",
+    )?
+    .ok_or_else(|| OAuthError::Message("Invalid response_types_supported".to_string()))?;
     let mut extra = input.clone();
     for key in [
         "issuer",
@@ -317,9 +320,15 @@ pub fn parse_authorization_server_metadata(
     }
     Ok(AuthorizationServerMetadata {
         issuer: safe_url(input.get("issuer"), "authorization server issuer")?,
-        authorization_endpoint: safe_url(input.get("authorization_endpoint"), "authorization endpoint")?,
+        authorization_endpoint: safe_url(
+            input.get("authorization_endpoint"),
+            "authorization endpoint",
+        )?,
         token_endpoint: safe_url(input.get("token_endpoint"), "token endpoint")?,
-        registration_endpoint: optional_url(input.get("registration_endpoint"), "registration endpoint")?,
+        registration_endpoint: optional_url(
+            input.get("registration_endpoint"),
+            "registration endpoint",
+        )?,
         scopes_supported: optional_strings(input.get("scopes_supported"), "scopes_supported")?,
         response_types_supported: response_types,
         grant_types_supported: optional_strings(
@@ -353,10 +362,7 @@ pub fn parse_oauth_tokens(value: &Value) -> Result<OAuthTokens, OAuthError> {
         Some(Value::String(text)) if !text.is_empty() => text.parse::<f64>().ok(),
         Some(_) => None,
     };
-    if input.get("expires_in").is_some()
-        && !absent(input.get("expires_in"))
-        && expires.is_none()
-    {
+    if input.get("expires_in").is_some() && !absent(input.get("expires_in")) && expires.is_none() {
         return Err(OAuthError::Message("Invalid expires_in".to_string()));
     }
     Ok(OAuthTokens {
@@ -387,8 +393,11 @@ pub fn parse_client_information(value: &Value) -> Result<OAuthClientInformation,
         client_id: required_string(input.get("client_id"), "client_id")?,
         client_secret: optional_string(input.get("client_secret"), "client_secret")?,
         client_id_issued_at: input.get("client_id_issued_at").and_then(Value::as_f64),
-        client_secret_expires_at: input.get("client_secret_expires_at").and_then(Value::as_f64),
-        redirect_uris: optional_strings(input.get("redirect_uris"), "redirect_uris")?.unwrap_or_default(),
+        client_secret_expires_at: input
+            .get("client_secret_expires_at")
+            .and_then(Value::as_f64),
+        redirect_uris: optional_strings(input.get("redirect_uris"), "redirect_uris")?
+            .unwrap_or_default(),
         token_endpoint_auth_method: optional_string(
             input.get("token_endpoint_auth_method"),
             "token_endpoint_auth_method",
@@ -406,7 +415,9 @@ mod tests {
     #[test]
     fn metadata_urls_must_be_http() {
         assert!(parse_protected_resource_metadata(&json!({"resource": "file:///x"})).is_err());
-        assert!(parse_protected_resource_metadata(&json!({"resource": "https://example.com"})).is_ok());
+        assert!(
+            parse_protected_resource_metadata(&json!({"resource": "https://example.com"})).is_ok()
+        );
     }
 
     #[test]

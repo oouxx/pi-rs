@@ -395,7 +395,10 @@ impl std::fmt::Debug for ToolDefinition {
             .field("namespace", &self.namespace)
             .field("output_schema", &self.output_schema)
             .field("annotations", &self.annotations)
-            .field("reaches_tools", &self.reaches_tools.as_ref().map(|_| "Some(fn)"))
+            .field(
+                "reaches_tools",
+                &self.reaches_tools.as_ref().map(|_| "Some(fn)"),
+            )
             .field("execute", &self.execute.as_ref().map(|_| "Some(fn)"))
             .field("render", &self.render.as_ref().map(|_| "Some(fn)"))
             .finish()

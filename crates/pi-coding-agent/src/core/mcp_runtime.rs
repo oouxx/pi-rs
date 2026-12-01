@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use pi_mcp::oauth::OAuthError;
 use pi_mcp::{
-    CallToolResult, ListResourceTemplatesResult, ListResourcesResult, McpClient,
-    McpClientOptions, McpError, McpRequestOptions, McpTransport, ReadResourceResult, Root,
-    RootsProvider, StreamableHttpTransport, StreamableHttpTransportOptions, Subscription, Tool,
+    CallToolResult, ListResourceTemplatesResult, ListResourcesResult, McpClient, McpClientOptions,
+    McpError, McpRequestOptions, McpTransport, ReadResourceResult, Root, RootsProvider,
+    StreamableHttpTransport, StreamableHttpTransportOptions, Subscription, Tool,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -86,15 +86,24 @@ pub(crate) struct Inner {
 
 impl Inner {
     fn state(&self) -> McpServerState {
-        *self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn set_state(&self, state: McpServerState) {
-        *self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
     }
 
     fn set_error(&self, error: Option<String>) {
-        *self.error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
+        *self
+            .error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
     }
 
     fn tools(&self) -> MutexGuard<'_, Vec<Tool>> {
@@ -122,9 +131,7 @@ impl std::fmt::Debug for McpServerConnection {
 impl McpServerConnection {
     /// Create a connection; no transport is opened until [`Self::get_client`].
     pub fn new(entry: LoadedServer, cwd: impl Into<String>) -> Self {
-        let agent_dir = crate::config::get_agent_dir()
-            .to_string_lossy()
-            .to_string();
+        let agent_dir = crate::config::get_agent_dir().to_string_lossy().to_string();
         Self::with_agent_dir(entry, cwd, agent_dir)
     }
 
@@ -205,10 +212,7 @@ impl McpServerConnection {
     }
 
     /// Register a listener called with the new tools after `list_changed`.
-    pub fn set_change_listener(
-        &self,
-        listener: Option<ToolChangeListener>,
-    ) {
+    pub fn set_change_listener(&self, listener: Option<ToolChangeListener>) {
         *self
             .inner
             .change_listener
@@ -298,7 +302,10 @@ impl McpServerConnection {
                 self.inner.set_state(McpServerState::Failed);
                 let error = format!("timed out after {}s", CONNECT_TIMEOUT.as_secs());
                 self.inner.set_error(Some(error.clone()));
-                Err(format!("MCP server \"{}\" failed to connect: {error}", self.name()))
+                Err(format!(
+                    "MCP server \"{}\" failed to connect: {error}",
+                    self.name()
+                ))
             }
         }
     }
@@ -501,7 +508,10 @@ impl McpServerConnection {
                 timeout: Some(self.timeout()),
                 on_progress: None,
             };
-            match client.call_tool(name, Some(arguments.clone()), options).await {
+            match client
+                .call_tool(name, Some(arguments.clone()), options)
+                .await
+            {
                 Ok(result) => {
                     self.inner.set_state(McpServerState::Connected);
                     return Ok(result);
@@ -511,8 +521,7 @@ impl McpServerConnection {
                     *self.inner.client.lock().await = None;
                     continue;
                 }
-                Err(McpError::AuthRequired { .. })
-                | Err(McpError::OAuth(_)) => {
+                Err(McpError::AuthRequired { .. }) | Err(McpError::OAuth(_)) => {
                     self.inner.set_state(McpServerState::NeedsAuth);
                     return Err(format!(
                         "MCP server \"{}\" requires sign-in; run /mcp or `pi-rs mcp login {}`",
@@ -655,16 +664,19 @@ fn resolve_headers(
                 .iter()
                 .map(|(header, value)| (header.clone(), value.clone()))
                 .collect();
-            Ok(resolve_headers_or_throw(Some(&source), &format!("MCP server \"{name}\" headers"))?
-                .unwrap_or_default()
-                .into_iter()
-                .collect())
+            Ok(
+                resolve_headers_or_throw(Some(&source), &format!("MCP server \"{name}\" headers"))?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+            )
         }
         None => Ok(BTreeMap::new()),
     }
 }
 
-fn expand_home(value: &str) -> String {    let Some(home) = dirs::home_dir() else {
+fn expand_home(value: &str) -> String {
+    let Some(home) = dirs::home_dir() else {
         return value.to_string();
     };
     if value == "~" {
@@ -698,9 +710,7 @@ pub fn stderr_tail(value: &str) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::core::mcp_servers::{
-        validate_mcp_server_config, LoadedServer, McpScope,
-    };
+    use crate::core::mcp_servers::{validate_mcp_server_config, LoadedServer, McpScope};
     use serde_json::json;
 
     const SERVER_SCRIPT: &str = r#"#!/bin/sh
@@ -745,11 +755,9 @@ done
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("server.sh");
         std::fs::write(&script, SERVER_SCRIPT).unwrap();
-        let config = validate_mcp_server_config(
-            "echo",
-            &json!({"command": "/bin/sh", "args": [script]}),
-        )
-        .unwrap();
+        let config =
+            validate_mcp_server_config("echo", &json!({"command": "/bin/sh", "args": [script]}))
+                .unwrap();
         let entry = LoadedServer {
             name: "echo".to_string(),
             config,
@@ -759,7 +767,10 @@ done
         };
         let cwd = dir.path().to_string_lossy().to_string();
         let connection = McpServerConnection::with_agent_dir(entry, &cwd, &cwd);
-        connection.get_client().await.expect("stdio server connects");
+        connection
+            .get_client()
+            .await
+            .expect("stdio server connects");
         assert_eq!(connection.tools().len(), 1);
         assert_eq!(connection.tools()[0].name, "echo");
         connection.close().await;

@@ -100,10 +100,12 @@ impl LegacySseTransport {
     fn build_headers(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         for (name, value) in &self.inner.options.headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|error| McpError::Transport(format!("invalid header name '{name}': {error}")))?;
-            let header_value = HeaderValue::from_str(value)
-                .map_err(|error| McpError::Transport(format!("invalid header value for '{name}': {error}")))?;
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                McpError::Transport(format!("invalid header name '{name}': {error}"))
+            })?;
+            let header_value = HeaderValue::from_str(value).map_err(|error| {
+                McpError::Transport(format!("invalid header value for '{name}': {error}"))
+            })?;
             headers.insert(header_name, header_value);
         }
         Ok(headers)
@@ -241,7 +243,9 @@ impl McpTransport for LegacySseTransport {
         }
         if self.inner.closed.load(Ordering::SeqCst) {
             self.inner.started.store(false, Ordering::SeqCst);
-            return Err(McpError::ConnectionClosed("MCP connection closed".to_string()));
+            return Err(McpError::ConnectionClosed(
+                "MCP connection closed".to_string(),
+            ));
         }
         let mut headers = self.build_headers()?;
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
@@ -282,7 +286,9 @@ impl McpTransport for LegacySseTransport {
 
     async fn send(&self, message: JsonRpcMessage, options: McpTransportSendOptions) -> Result<()> {
         if self.inner.closed.load(Ordering::SeqCst) {
-            return Err(McpError::ConnectionClosed("MCP connection closed".to_string()));
+            return Err(McpError::ConnectionClosed(
+                "MCP connection closed".to_string(),
+            ));
         }
         if options.is_cancelled() {
             return Err(McpError::Aborted);

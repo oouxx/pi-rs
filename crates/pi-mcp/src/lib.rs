@@ -15,10 +15,10 @@ pub mod transports;
 
 pub use client::{McpClient, McpClientOptions, McpRequestOptions, RootsProvider};
 pub use error::{McpError, Result};
-pub use protocol::content::{to_llm_content, CallToolResult, ContentBlock, LlmContent, ResourceContents};
+pub use protocol::content::{
+    to_llm_content, CallToolResult, ContentBlock, LlmContent, ResourceContents,
+};
 pub use protocol::jsonrpc::{JsonRpcId, JsonRpcMessage};
 pub use protocol::types::*;
 pub use transport::{McpTransport, McpTransportSendOptions, Subscription};
-pub use transports::streamable_http::{
-    StreamableHttpTransport, StreamableHttpTransportOptions,
-};
+pub use transports::streamable_http::{StreamableHttpTransport, StreamableHttpTransportOptions};

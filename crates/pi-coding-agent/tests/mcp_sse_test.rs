@@ -13,9 +13,7 @@ use std::sync::Arc;
 
 use pi_coding_agent::core::mcp_config::load_mcp_config;
 use pi_coding_agent::core::mcp_runtime::McpServerConnection;
-use pi_coding_agent::core::mcp_servers::{
-    validate_mcp_server_config, LoadedServer, McpScope,
-};
+use pi_coding_agent::core::mcp_servers::{validate_mcp_server_config, LoadedServer, McpScope};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -166,11 +164,9 @@ async fn write_chunk(
 #[tokio::test]
 async fn sse_server_tool_round_trip() {
     let url = spawn_mock_sse_server().await;
-    let config = validate_mcp_server_config(
-        "mock",
-        &serde_json::json!({"type": "sse", "url": url}),
-    )
-    .expect("valid config");
+    let config =
+        validate_mcp_server_config("mock", &serde_json::json!({"type": "sse", "url": url}))
+            .expect("valid config");
     let entry = LoadedServer {
         name: "mock".to_string(),
         config,
@@ -178,8 +174,11 @@ async fn sse_server_tool_round_trip() {
         scope: McpScope::Extension,
         override_path: None,
     };
-    let connection =
-        McpServerConnection::with_agent_dir(entry, std::env::temp_dir().to_string_lossy(), std::env::temp_dir().to_string_lossy());
+    let connection = McpServerConnection::with_agent_dir(
+        entry,
+        std::env::temp_dir().to_string_lossy(),
+        std::env::temp_dir().to_string_lossy(),
+    );
     connection.get_client().await.expect("connect over SSE");
     let tools = connection.tools();
     assert_eq!(tools.len(), 1);
@@ -212,10 +211,7 @@ async fn config_file_sse_server_is_connected() {
     )
     .expect("write mcp.json");
 
-    let loaded = load_mcp_config(
-        cwd.to_str().unwrap(),
-        agent_dir.to_str().unwrap(),
-    );
+    let loaded = load_mcp_config(cwd.to_str().unwrap(), agent_dir.to_str().unwrap());
     assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
     assert_eq!(loaded.servers.len(), 1);
     let entry = loaded.servers[0].clone();
@@ -224,7 +220,10 @@ async fn config_file_sse_server_is_connected() {
         cwd.to_string_lossy(),
         agent_dir.to_string_lossy(),
     );
-    connection.get_client().await.expect("connect configured SSE server");
+    connection
+        .get_client()
+        .await
+        .expect("connect configured SSE server");
     assert_eq!(connection.tools().len(), 1);
     assert_eq!(connection.tools()[0].name, "echo");
     connection.close().await;

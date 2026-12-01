@@ -784,9 +784,10 @@ async fn handle_subcommand(cmd: &str, args: &[String]) -> i32 {
 
     match cmd {
         "update" => {
-            let wants_package_update = args.iter().any(|a| {
-                a == "--all" || a == "-a" || a == "--extensions" || a == "--extension"
-            }) || args.iter().any(|a| !a.starts_with('-'));
+            let wants_package_update = args
+                .iter()
+                .any(|a| a == "--all" || a == "-a" || a == "--extensions" || a == "--extension")
+                || args.iter().any(|a| !a.starts_with('-'));
             if wants_package_update {
                 eprintln!(
                     "{} Package management is not supported in pi-rs (extensions are Rust-native).",

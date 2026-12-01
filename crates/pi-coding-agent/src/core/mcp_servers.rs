@@ -226,8 +226,10 @@ fn tool_pattern_matches(pattern: &str, name: &str) -> bool {
 
 /// Whether a tool name matches any exact name or `*` pattern.
 pub fn create_tool_name_matcher(entries: &[String]) -> impl Fn(&str) -> bool + '_ {
-    let names: std::collections::HashSet<&String> =
-        entries.iter().filter(|entry| !entry.contains('*')).collect();
+    let names: std::collections::HashSet<&String> = entries
+        .iter()
+        .filter(|entry| !entry.contains('*'))
+        .collect();
     move |name: &str| {
         names.contains(&name.to_string())
             || entries
@@ -265,9 +267,8 @@ pub fn is_loopback_redirect_uri(value: &str) -> bool {
 pub fn is_client_metadata_document_callback(callback_url: Option<&str>) -> bool {
     match callback_url {
         None => true,
-        Some(value) => Url::parse(value).is_ok_and(|url| {
-            url.host_str() != Some("[::1]") && url.path() == "/callback"
-        }),
+        Some(value) => Url::parse(value)
+            .is_ok_and(|url| url.host_str() != Some("[::1]") && url.path() == "/callback"),
     }
 }
 
@@ -311,7 +312,9 @@ fn validate_oauth(value: Option<&Value>) -> Result<Option<McpOAuthConfig>, Strin
         let url = Url::parse(callback_url).map_err(|error| error.to_string())?;
         if let (Some(url_port), Some(port)) = (url.port(), oauth.callback_port) {
             if url_port != port {
-                return Err("oauth.callbackUrl and oauth.callbackPort name different ports".to_string());
+                return Err(
+                    "oauth.callbackUrl and oauth.callbackPort name different ports".to_string(),
+                );
             }
         }
         oauth.callback_url = Some(callback_url.to_string());
@@ -330,11 +333,13 @@ fn validate_oauth(value: Option<&Value>) -> Result<Option<McpOAuthConfig>, Strin
         oauth.client_name = Some(client_name.to_string());
     }
     if let Some(registration) = object.get("clientRegistration") {
-        let registration = registration
-            .as_str()
-            .ok_or_else(|| "oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"".to_string())?;
+        let registration = registration.as_str().ok_or_else(|| {
+            "oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"".to_string()
+        })?;
         if !matches!(registration, "auto" | "dcr" | "cimd") {
-            return Err("oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"".to_string());
+            return Err(
+                "oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"".to_string(),
+            );
         }
         if registration == "cimd" {
             if oauth.client_id.is_some() || oauth.client_name.is_some() {
@@ -408,9 +413,9 @@ fn exposure_name(exposure: McpExposure) -> &'static str {
 /// Validate one `mcpServers` entry.
 pub fn validate_mcp_server_config(name: &str, raw: &Value) -> Result<McpServerConfig, String> {
     if name.is_empty()
-        || !name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-')
+        || !name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
     {
         return Err(format!(
             "invalid server name \"{name}\" (use letters, digits, \"_\" and \"-\")"
@@ -430,7 +435,10 @@ pub fn validate_mcp_server_config(name: &str, raw: &Value) -> Result<McpServerCo
                 );
             }
         }
-        if let Some(tool_exposure) = object.get_mut("toolExposure").and_then(Value::as_object_mut) {
+        if let Some(tool_exposure) = object
+            .get_mut("toolExposure")
+            .and_then(Value::as_object_mut)
+        {
             for value in tool_exposure.values_mut() {
                 if let Some(exposure) = value.as_str().and_then(McpExposure::parse) {
                     *value = Value::String(exposure_name(exposure).to_string());
@@ -470,7 +478,10 @@ pub fn validate_mcp_server_config(name: &str, raw: &Value) -> Result<McpServerCo
     }
     if let Some(enabled) = &config.enabled {
         let _ = enabled;
-    } else if object.get("enabled").is_some_and(|value| !value.is_boolean()) {
+    } else if object
+        .get("enabled")
+        .is_some_and(|value| !value.is_boolean())
+    {
         return Err(format!("server \"{name}\": enabled must be a boolean"));
     }
     if object
@@ -485,14 +496,15 @@ pub fn validate_mcp_server_config(name: &str, raw: &Value) -> Result<McpServerCo
                 "server \"{name}\": timeout must be a positive number of seconds"
             ));
         }
-    } else if object.get("timeout").is_some_and(|value| !value.is_number()) {
+    } else if object
+        .get("timeout")
+        .is_some_and(|value| !value.is_number())
+    {
         return Err(format!(
             "server \"{name}\": timeout must be a positive number of seconds"
         ));
     }
-    if config.kind.as_deref() == Some("sse")
-        && config.command.is_some()
-    {
+    if config.kind.as_deref() == Some("sse") && config.command.is_some() {
         return Err(format!(
             "server \"{name}\": legacy SSE transport needs a url, not a command"
         ));
@@ -543,7 +555,9 @@ pub fn validate_mcp_server_config(name: &str, raw: &Value) -> Result<McpServerCo
                 .as_array()
                 .is_some_and(|args| args.iter().all(Value::is_string))
             {
-                return Err(format!("server \"{name}\": args must be an array of strings"));
+                return Err(format!(
+                    "server \"{name}\": args must be an array of strings"
+                ));
             }
         }
         if let Some(env) = object.get("env") {
@@ -722,9 +736,7 @@ fn truncate(text: &str, max: usize) -> String {
 ///
 /// Only enabled servers whose tools are not declared directly are listed;
 /// pi-rs reaches both `codemode` and `deferred` through `tool_search`.
-pub fn render_mcp_servers_section(
-    listings: &[(String, McpExposure, String)],
-) -> Option<String> {
+pub fn render_mcp_servers_section(listings: &[(String, McpExposure, String)]) -> Option<String> {
     let mut listed: Vec<&(String, McpExposure, String)> = listings
         .iter()
         .filter(|(_, exposure, _)| {
@@ -735,7 +747,8 @@ pub fn render_mcp_servers_section(
         return None;
     }
     listed.sort_by(|a, b| a.0.cmp(&b.0));
-    let intro = "MCP servers whose tools are not declared to you. Load their tools with `tool_search`.";
+    let intro =
+        "MCP servers whose tools are not declared to you. Load their tools with `tool_search`.";
     let heads: Vec<String> = listed
         .iter()
         .map(|(name, _, _)| format!("- {} (tool_search)", mcp_namespace(name)))
@@ -858,10 +871,7 @@ mod tests {
             &json!({"url": "https://example.com/mcp", "oauth": {"callbackUrl": "http://127.0.0.1:7777/callback"}}),
         )
         .unwrap();
-        assert_eq!(
-            config.oauth.unwrap().callback_port,
-            None,
-        );
+        assert_eq!(config.oauth.unwrap().callback_port, None,);
     }
 
     #[test]

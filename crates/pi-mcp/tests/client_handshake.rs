@@ -89,7 +89,10 @@ async fn run_server(transport: Arc<pi_mcp::transports::in_memory::InMemoryTransp
 #[tokio::test]
 async fn handshake_lists_and_calls_tools() {
     let (client_transport, server_transport) = create_in_memory_transport_pair();
-    server_transport.start().await.expect("server transport starts");
+    server_transport
+        .start()
+        .await
+        .expect("server transport starts");
     let server = tokio::spawn(run_server(server_transport));
     let client = McpClient::new(McpClientOptions::new("test", "1"));
     let initialized = client
@@ -97,7 +100,10 @@ async fn handshake_lists_and_calls_tools() {
         .await
         .expect("client initializes");
     assert_eq!(initialized.protocol_version, LATEST_PROTOCOL_VERSION);
-    assert_eq!(client.connection_state(), pi_mcp::client::ClientState::Connected);
+    assert_eq!(
+        client.connection_state(),
+        pi_mcp::client::ClientState::Connected
+    );
 
     let tools = client
         .list_tools(McpRequestOptions::default())
@@ -125,7 +131,10 @@ async fn handshake_lists_and_calls_tools() {
 #[tokio::test]
 async fn unknown_method_is_a_json_rpc_error() {
     let (client_transport, server_transport) = create_in_memory_transport_pair();
-    server_transport.start().await.expect("server transport starts");
+    server_transport
+        .start()
+        .await
+        .expect("server transport starts");
     let server = tokio::spawn(run_server(server_transport));
     let client = McpClient::new(McpClientOptions::new("test", "1"));
     client

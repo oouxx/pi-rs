@@ -65,7 +65,9 @@ impl InMemoryTransport {
 impl McpTransport for InMemoryTransport {
     async fn start(&self) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(McpError::ConnectionClosed("MCP connection closed".to_string()));
+            return Err(McpError::ConnectionClosed(
+                "MCP connection closed".to_string(),
+            ));
         }
         self.started.store(true, Ordering::SeqCst);
         Ok(())
@@ -73,7 +75,9 @@ impl McpTransport for InMemoryTransport {
 
     async fn send(&self, message: JsonRpcMessage, options: McpTransportSendOptions) -> Result<()> {
         if !self.started.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-            return Err(McpError::ConnectionClosed("MCP connection closed".to_string()));
+            return Err(McpError::ConnectionClosed(
+                "MCP connection closed".to_string(),
+            ));
         }
         if options.is_cancelled() {
             return Err(McpError::Aborted);
@@ -83,7 +87,9 @@ impl McpTransport for InMemoryTransport {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-            .ok_or_else(|| McpError::ConnectionClosed("In-memory MCP peer is not connected".to_string()))?;
+            .ok_or_else(|| {
+                McpError::ConnectionClosed("In-memory MCP peer is not connected".to_string())
+            })?;
         if !peer.started.load(Ordering::SeqCst) || peer.closed.load(Ordering::SeqCst) {
             return Err(McpError::ConnectionClosed(
                 "In-memory MCP peer is not connected".to_string(),

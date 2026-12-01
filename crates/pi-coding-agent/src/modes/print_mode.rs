@@ -199,14 +199,8 @@ async fn run_text_mode(
         ..
     }) = messages.last()
     {
-        if matches!(
-            stop_reason,
-            Some(StopReason::Error | StopReason::Aborted)
-        ) {
-            eprintln!(
-                "{}",
-                error_message.as_deref().unwrap_or("Request failed")
-            );
+        if matches!(stop_reason, Some(StopReason::Error | StopReason::Aborted)) {
+            eprintln!("{}", error_message.as_deref().unwrap_or("Request failed"));
             return 1;
         }
         for block in content {

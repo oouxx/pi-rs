@@ -61,7 +61,11 @@ fn field(header: &str, name: &str) -> Option<String> {
         if let Some(quoted) = rest.strip_prefix('"') {
             if let Some(end) = quoted.find('"') {
                 let value = &quoted[..end];
-                return if value.is_empty() { None } else { Some(value.to_string()) };
+                return if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                };
             }
             return None;
         }
@@ -143,13 +147,15 @@ pub async fn discover_protected_resource_metadata(
         Some(url) => url.clone(),
         None => well_known_url(server_url, "oauth-protected-resource", &path)?,
     };
-    let mut response = fetch_metadata(&first, client, &protocol_version, options.cancel.as_ref()).await?;
+    let mut response =
+        fetch_metadata(&first, client, &protocol_version, options.cancel.as_ref()).await?;
     if options.resource_metadata_url.is_none()
         && server_url.path() != "/"
         && is_discovery_miss(response.status().as_u16())
     {
         let root = well_known_url(server_url, "oauth-protected-resource", "")?;
-        response = fetch_metadata(&root, client, &protocol_version, options.cancel.as_ref()).await?;
+        response =
+            fetch_metadata(&root, client, &protocol_version, options.cancel.as_ref()).await?;
     }
     if !response.status().is_success() {
         return Err(OAuthError::Message(format!(
@@ -167,7 +173,11 @@ pub fn build_authorization_server_discovery_urls(
 ) -> Result<Vec<Url>, OAuthError> {
     let path = path_suffix(authorization_server_url.path());
     let mut urls = vec![
-        well_known_url(authorization_server_url, "oauth-authorization-server", &path)?,
+        well_known_url(
+            authorization_server_url,
+            "oauth-authorization-server",
+            &path,
+        )?,
         well_known_url(authorization_server_url, "openid-configuration", &path)?,
     ];
     if !path.is_empty() {
@@ -191,7 +201,8 @@ pub async fn discover_authorization_server_metadata(
         .clone()
         .unwrap_or_else(|| LATEST_PROTOCOL_VERSION.to_string());
     for url in build_authorization_server_discovery_urls(authorization_server_url)? {
-        let response = fetch_metadata(&url, client, &protocol_version, options.cancel.as_ref()).await?;
+        let response =
+            fetch_metadata(&url, client, &protocol_version, options.cancel.as_ref()).await?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
             if is_discovery_miss(status) {
@@ -231,11 +242,12 @@ pub async fn discover_oauth_server_info(
     client: &Client,
     options: &DiscoveryOptions,
 ) -> Result<OAuthServerInfo, OAuthError> {
-    let resource_metadata = match discover_protected_resource_metadata(server_url, client, options).await {
-        Ok(metadata) => Some(metadata),
-        Err(error @ OAuthError::Network(_)) => return Err(error),
-        Err(_) => None,
-    };
+    let resource_metadata =
+        match discover_protected_resource_metadata(server_url, client, options).await {
+            Ok(metadata) => Some(metadata),
+            Err(error @ OAuthError::Network(_)) => return Err(error),
+            Err(_) => None,
+        };
 
     if let Some(metadata_url) = &options.authorization_server_metadata_url {
         let protocol_version = options
@@ -277,7 +289,8 @@ pub async fn discover_oauth_server_info(
             root.set_fragment(None);
             root
         });
-    let metadata = discover_authorization_server_metadata(&authorization_server_url, client, options).await?;
+    let metadata =
+        discover_authorization_server_metadata(&authorization_server_url, client, options).await?;
     Ok(OAuthServerInfo {
         authorization_server_url: authorization_server_url.to_string(),
         authorization_server_metadata: metadata,
@@ -359,8 +372,14 @@ mod tests {
             &Url::parse("https://example.com/tenant").unwrap(),
         )
         .unwrap();
-        assert_eq!(urls[0].as_str(), "https://example.com/.well-known/oauth-authorization-server/tenant");
-        assert_eq!(urls[1].as_str(), "https://example.com/.well-known/openid-configuration/tenant");
+        assert_eq!(
+            urls[0].as_str(),
+            "https://example.com/.well-known/oauth-authorization-server/tenant"
+        );
+        assert_eq!(
+            urls[1].as_str(),
+            "https://example.com/.well-known/openid-configuration/tenant"
+        );
         assert_eq!(
             urls[2].as_str(),
             "https://example.com/tenant/.well-known/openid-configuration"

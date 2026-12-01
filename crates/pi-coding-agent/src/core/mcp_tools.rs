@@ -19,11 +19,7 @@ pub const MCP_OUTPUT_MAX_BYTES: usize = 20 * 1024;
 const MAX_TOOL_NAME_LENGTH: usize = 64;
 
 /// `mcp__<server>__<tool>`, sanitized and shortened with a hash suffix.
-pub fn create_mcp_tool_name(
-    server: &str,
-    tool: &str,
-    is_taken: impl Fn(&str) -> bool,
-) -> String {
+pub fn create_mcp_tool_name(server: &str, tool: &str, is_taken: impl Fn(&str) -> bool) -> String {
     let name = format!("mcp__{server}__{tool}").replace(
         |character: char| !(character.is_ascii_alphanumeric() || character == '_'),
         "_",
@@ -118,7 +114,12 @@ fn text_of(content: &[Value]) -> String {
     content
         .iter()
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-        .map(|block| block.get("text").and_then(Value::as_str).unwrap_or_default())
+        .map(|block| {
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -232,10 +233,7 @@ fn extension_of(uri: &str) -> String {
 
 /// Save a binary resource to an owner-only temp file.
 fn save_binary_output(data: &[u8], extension: &str) -> Result<String, String> {
-    let path = std::env::temp_dir().join(format!(
-        "pi-mcp-{}{extension}",
-        uuid::Uuid::new_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("pi-mcp-{}{extension}", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -345,7 +343,11 @@ fn block_to_content(server: &str, block: &ContentBlock) -> Vec<Value> {
 }
 
 /// Convert an MCP `CallToolResult` into a pi `ToolCallOutput`.
-pub fn convert_mcp_result(server: &str, tool: &str, result: CallToolResult) -> pi_extension_api::ToolCallOutput {
+pub fn convert_mcp_result(
+    server: &str,
+    tool: &str,
+    result: CallToolResult,
+) -> pi_extension_api::ToolCallOutput {
     let mut content: Vec<Value> = result
         .content
         .iter()
@@ -408,7 +410,9 @@ pub fn create_mcp_tool_definition(
     let connection = connection.clone();
     let label = format!("{server}/{}", tool.name);
     let execute: pi_extension_api::ToolExecuteFn = Arc::new(
-        move |_tool_call_id: String, params: Value, signal: Option<tokio::sync::watch::Receiver<bool>>| {
+        move |_tool_call_id: String,
+              params: Value,
+              signal: Option<tokio::sync::watch::Receiver<bool>>| {
             let connection = connection.clone();
             let server = server.clone();
             let tool_name = tool_name.clone();
@@ -425,7 +429,9 @@ pub fn create_mcp_tool_definition(
                 let result = connection
                     .call_tool(&tool_name, arguments, Some(cancel))
                     .await
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                        error.into()
+                    })?;
                 Ok(convert_mcp_result(&server, &tool_name, result))
             })
         },

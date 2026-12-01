@@ -11,9 +11,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::oauth::errors::OAuthError;
-use crate::oauth::flow::{
-    InvalidateKind, OAuthClientMetadataDocument, OAuthClientProvider,
-};
+use crate::oauth::flow::{InvalidateKind, OAuthClientMetadataDocument, OAuthClientProvider};
 use crate::oauth::types::{
     AuthorizationServerMetadata, OAuthClientInformation, OAuthClientMetadata, OAuthDiscoveryState,
     OAuthTokens,
@@ -78,8 +76,11 @@ impl McpOAuthStateStore for MemoryOAuthStateStore {
     }
 }
 
-type ClientMetadataDocumentFn =
-    Arc<dyn Fn(Option<&AuthorizationServerMetadata>) -> Option<OAuthClientMetadataDocument> + Send + Sync>;
+type ClientMetadataDocumentFn = Arc<
+    dyn Fn(Option<&AuthorizationServerMetadata>) -> Option<OAuthClientMetadataDocument>
+        + Send
+        + Sync,
+>;
 
 /// Options for [`McpOAuthProvider`].
 #[derive(Clone)]
@@ -133,8 +134,10 @@ impl McpOAuthProvider {
             client_metadata.redirect_uris = vec![options.redirect_url.clone()];
         }
         if client_metadata.grant_types.is_none() {
-            client_metadata.grant_types =
-                Some(vec!["authorization_code".to_string(), "refresh_token".to_string()]);
+            client_metadata.grant_types = Some(vec![
+                "authorization_code".to_string(),
+                "refresh_token".to_string(),
+            ]);
         }
         if client_metadata.response_types.is_none() {
             client_metadata.response_types = Some(vec!["code".to_string()]);

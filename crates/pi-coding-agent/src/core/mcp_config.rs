@@ -15,8 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::core::mcp_servers::{
-    global_config_path, project_config_path, LoadedServer, McpExposure, McpScope,
-    McpServerConfig,
+    global_config_path, project_config_path, LoadedServer, McpExposure, McpScope, McpServerConfig,
 };
 use crate::core::mcp_servers::{mcp_namespace, validate_mcp_server_config};
 
@@ -48,13 +47,11 @@ fn is_record(value: &Value) -> bool {
 }
 
 fn is_override(value: &Value) -> bool {
-    value
-        .as_object()
-        .is_some_and(|object| {
-            object.get("command").is_none()
-                && object.get("url").is_none()
-                && object.get("type").is_none()
-        })
+    value.as_object().is_some_and(|object| {
+        object.get("command").is_none()
+            && object.get("url").is_none()
+            && object.get("type").is_none()
+    })
 }
 
 fn read_config_file(
@@ -119,7 +116,9 @@ fn read_config_file(
                 continue;
             }
             let mut merged = serde_json::to_value(&base.config).unwrap_or(Value::Null);
-            if let (Some(merged), Some(override_values)) = (merged.as_object_mut(), value.as_object()) {
+            if let (Some(merged), Some(override_values)) =
+                (merged.as_object_mut(), value.as_object())
+            {
                 for key in OVERRIDE_KEYS {
                     if let Some(override_value) = override_values.get(key) {
                         merged.insert(key.to_string(), override_value.clone());
@@ -153,8 +152,7 @@ fn read_config_file(
         };
         // Names that differ only in `-` and `_` would share a namespace.
         if let Some(clash) = servers.keys().find(|other| {
-            other.as_str() != name.as_str()
-                && mcp_namespace(other) == mcp_namespace(&name)
+            other.as_str() != name.as_str() && mcp_namespace(other) == mcp_namespace(&name)
         }) {
             errors.push(format!(
                 "{}: server \"{name}\" conflicts with \"{clash}\"",
@@ -238,7 +236,8 @@ fn read_value(path: &Path) -> Result<Value, String> {
 
 fn write_value(path: &Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
     }
     let indent = std::fs::read_to_string(path)
         .ok()
@@ -263,9 +262,7 @@ fn write_value(path: &Path, value: &Value) -> Result<(), String> {
     std::fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn servers_object_mut(
-    value: &mut Value,
-) -> Result<&mut serde_json::Map<String, Value>, String> {
+fn servers_object_mut(value: &mut Value) -> Result<&mut serde_json::Map<String, Value>, String> {
     let object = value
         .as_object_mut()
         .ok_or_else(|| "mcp.json must contain a JSON object".to_string())?;
@@ -416,7 +413,10 @@ mod tests {
         let loaded = load_mcp_config(cwd.to_str().unwrap(), agent_dir.to_str().unwrap());
         assert!(loaded.servers.is_empty());
         assert!(
-            loaded.errors.iter().any(|error| error.contains("auth is only allowed")),
+            loaded
+                .errors
+                .iter()
+                .any(|error| error.contains("auth is only allowed")),
             "{:?}",
             loaded.errors
         );
@@ -433,7 +433,10 @@ mod tests {
         let loaded = load_mcp_config(dir.path().to_str().unwrap(), agent_dir.to_str().unwrap());
         assert_eq!(loaded.servers.len(), 1);
         assert!(
-            loaded.errors.iter().any(|error| error.contains("conflicts with")),
+            loaded
+                .errors
+                .iter()
+                .any(|error| error.contains("conflicts with")),
             "{:?}",
             loaded.errors
         );

@@ -31,8 +31,8 @@ pub struct ToolSearchMatch {
 }
 
 const STOP_WORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of",
-    "on", "or", "that", "the", "this", "to", "with",
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of", "on",
+    "or", "that", "the", "this", "to", "with",
 ];
 
 /// Naive singular form, so `issues` matches `issue`.
@@ -102,7 +102,10 @@ pub fn tokenize(text: &str) -> Vec<String> {
         .filter(|word| word.chars().any(char::is_alphanumeric))
         .filter(|word| !is_stop_word(word))
         .map(|word| {
-            if word.chars().all(|character| character.is_ascii_alphanumeric()) {
+            if word
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric())
+            {
                 stem(word)
             } else {
                 word.to_string()
@@ -277,9 +280,8 @@ impl Bm25Ranker {
                             || document.namespace_terms.contains(term)
                     })
                     .count() as f64;
-                let value = (1.0
-                    + (indexed.len() as f64 - frequency + 0.5) / (frequency + 0.5))
-                    .ln();
+                let value =
+                    (1.0 + (indexed.len() as f64 - frequency + 0.5) / (frequency + 0.5)).ln();
                 (term.clone(), value)
             })
             .collect();
@@ -287,8 +289,8 @@ impl Bm25Ranker {
         let exact_query = normalize_name(query);
         let mut matches: Vec<(ToolSearchMatch, usize, bool)> = Vec::new();
         for document in &indexed {
-            let norm = self.k1
-                * (1.0 - self.b + (self.b * document.text_length as f64) / average_length);
+            let norm =
+                self.k1 * (1.0 - self.b + (self.b * document.text_length as f64) / average_length);
             let mut score = 0.0;
             let mut covered = 0usize;
             for term in &query_terms {
@@ -328,13 +330,11 @@ impl Bm25Ranker {
             ));
         }
         matches.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| {
-                    b.0.score
-                        .partial_cmp(&a.0.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+            b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| {
+                b.0.score
+                    .partial_cmp(&a.0.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         });
         matches
             .into_iter()

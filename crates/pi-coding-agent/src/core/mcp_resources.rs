@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::core::mcp_runtime::McpServerConnection;
 use crate::core::mcp_servers::{
-    McpExposure, LIST_MCP_RESOURCE_TEMPLATES_TOOL, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
+    McpExposure, LIST_MCP_RESOURCES_TOOL, LIST_MCP_RESOURCE_TEMPLATES_TOOL, READ_MCP_RESOURCE_TOOL,
 };
 use crate::core::mcp_tools::{limit_content, to_tool_exposure};
 
@@ -115,13 +115,17 @@ pub fn create_mcp_resource_tool_definitions(
         let execute: pi_extension_api::ToolExecuteFn = Arc::new(move |_id, params, _signal| {
             let connections = Arc::clone(&connections);
             Box::pin(async move {
-                let server_name = optional_string(&params, "server")
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
-                let cursor = optional_string(&params, "cursor")
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+                let server_name = optional_string(&params, "server").map_err(
+                    |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
+                )?;
+                let cursor = optional_string(&params, "cursor").map_err(
+                    |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
+                )?;
                 let payload = list_resources_payload(&connections, server_name.as_deref(), cursor)
                     .await
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                        error.into()
+                    })?;
                 Ok(text_output(
                     serde_json::to_string(&payload).unwrap_or_default(),
                     json!({"server": server_name.unwrap_or_default(), "tool": LIST_MCP_RESOURCES_TOOL}),
@@ -155,14 +159,17 @@ pub fn create_mcp_resource_tool_definitions(
         let execute: pi_extension_api::ToolExecuteFn = Arc::new(move |_id, params, _signal| {
             let connections = Arc::clone(&connections);
             Box::pin(async move {
-                let server_name = optional_string(&params, "server")
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
-                let cursor = optional_string(&params, "cursor")
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
-                let payload =
-                    list_templates_payload(&connections, server_name.as_deref(), cursor)
-                        .await
-                        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+                let server_name = optional_string(&params, "server").map_err(
+                    |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
+                )?;
+                let cursor = optional_string(&params, "cursor").map_err(
+                    |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
+                )?;
+                let payload = list_templates_payload(&connections, server_name.as_deref(), cursor)
+                    .await
+                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                        error.into()
+                    })?;
                 Ok(text_output(
                     serde_json::to_string(&payload).unwrap_or_default(),
                     json!({"server": server_name.unwrap_or_default(), "tool": LIST_MCP_RESOURCE_TEMPLATES_TOOL}),
@@ -206,18 +213,19 @@ pub fn create_mcp_resource_tool_definitions(
                     .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
                         "uri must be provided".to_string().into()
                     })?;
-                let server = find_server(&connections, &server_name)
-                    .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
+                let server = find_server(&connections, &server_name).ok_or_else(
+                    || -> Box<dyn std::error::Error + Send + Sync> {
                         format!("MCP server \"{server_name}\" has no resources").into()
-                    })?;
-                let result = server
-                    .read_resource(&uri)
-                    .await
-                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+                    },
+                )?;
+                let result = server.read_resource(&uri).await.map_err(
+                    |error| -> Box<dyn std::error::Error + Send + Sync> { error.into() },
+                )?;
                 let mut content = Vec::new();
                 for contents in &result.contents {
                     if result.contents.len() > 1 {
-                        content.push(json!({"type": "text", "text": format!("{}:", contents.uri())}));
+                        content
+                            .push(json!({"type": "text", "text": format!("{}:", contents.uri())}));
                     }
                     let block = ContentBlock::Resource {
                         resource: contents.clone(),
@@ -241,7 +249,8 @@ pub fn create_mcp_resource_tool_definitions(
                     }
                 }
                 if content.is_empty() {
-                    content.push(json!({"type": "text", "text": format!("Resource {uri} is empty.")}));
+                    content
+                        .push(json!({"type": "text", "text": format!("Resource {uri} is empty.")}));
                 }
                 let (content, full_output) = limit_content(content);
                 let mut details = json!({"server": server_name, "tool": READ_MCP_RESOURCE_TOOL});
@@ -400,7 +409,10 @@ async fn list_templates_payload(
                 items
                     .iter()
                     .filter(|template| {
-                        !is_mcp_app_resource(Some(&template.uri_template), template.mime_type.as_deref())
+                        !is_mcp_app_resource(
+                            Some(&template.uri_template),
+                            template.mime_type.as_deref(),
+                        )
                     })
                     .map(|template| listed(server.name(), template_to_value(template))),
             ),
@@ -414,7 +426,10 @@ async fn list_templates_payload(
     Ok(payload)
 }
 
-fn templates_page_payload(server: &McpServerConnection, page: ListResourceTemplatesResult) -> Value {
+fn templates_page_payload(
+    server: &McpServerConnection,
+    page: ListResourceTemplatesResult,
+) -> Value {
     let mut payload = json!({
         "server": server.name(),
         "resourceTemplates": page.resource_templates.iter()
@@ -436,7 +451,10 @@ mod tests {
     #[test]
     fn filters_mcp_app_resources() {
         assert!(is_mcp_app_resource(Some("ui://app"), None));
-        assert!(is_mcp_app_resource(None, Some("text/html; profile=mcp-app")));
+        assert!(is_mcp_app_resource(
+            None,
+            Some("text/html; profile=mcp-app")
+        ));
         assert!(!is_mcp_app_resource(Some("file:///a"), Some("text/plain")));
     }
 }

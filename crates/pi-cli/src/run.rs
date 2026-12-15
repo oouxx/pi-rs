@@ -624,7 +624,7 @@ async fn resolve_session_id(
 fn build_model_registry(args: &CliArgs) -> Result<ModelRegistry, String> {
     // Ensure the full generated model list is available (the CLI path runs
     // before `create_agent_session`, which registers providers internally).
-    pi_coding_agent::pi_agent_core::pi_ai::providers::register_builtins::register_built_in_api_providers();
+    pi_ai::providers::register_builtins::register_built_in_api_providers();
     let registry = ModelRegistry::new(ModelRegistry::builtin_models_list());
     if let Some(key) = &args.api_key {
         // Resolve the provider: --provider, the provider of --model, or the
@@ -698,10 +698,7 @@ async fn prepare_initial_message(
     args: &CliArgs,
     cwd: &str,
     stdin_content: Option<String>,
-) -> (
-    Option<String>,
-    Vec<pi_coding_agent::pi_agent_core::pi_ai_types::ContentBlock>,
-) {
+) -> (Option<String>, Vec<pi_ai::types::ContentBlock>) {
     let (file_text, file_images) = if args.file_args.is_empty() {
         (None, Vec::new())
     } else {
@@ -714,15 +711,13 @@ async fn prepare_initial_message(
         file_images,
         stdin_content,
     });
-    let images: Vec<pi_coding_agent::pi_agent_core::pi_ai_types::ContentBlock> = result
+    let images: Vec<pi_ai::types::ContentBlock> = result
         .initial_images
         .into_iter()
-        .map(
-            |img| pi_coding_agent::pi_agent_core::pi_ai_types::ContentBlock::Image {
-                data: img.data,
-                mime_type: img.mime_type,
-            },
-        )
+        .map(|img| pi_ai::types::ContentBlock::Image {
+            data: img.data,
+            mime_type: img.mime_type,
+        })
         .collect();
     (result.initial_message, images)
 }
@@ -1018,7 +1013,7 @@ async fn handle_config_command(args: &[String], cwd: &str, agent_dir: &str) -> i
 /// List available models, delegating to the `list_models` module.
 async fn list_available_models(search: Option<&str>) -> i32 {
     // Ensure API providers are registered so pi-ai models are available
-    pi_coding_agent::pi_agent_core::pi_ai::providers::register_builtins::register_built_in_api_providers();
+    pi_ai::providers::register_builtins::register_built_in_api_providers();
 
     let model_registry = pi_coding_agent::core::model_registry::ModelRegistry::new(
         pi_coding_agent::core::model_registry::ModelRegistry::builtin_models_list(),

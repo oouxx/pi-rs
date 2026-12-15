@@ -13,12 +13,13 @@ path = "src/main.rs"
 
 [dependencies]
 pi-coding-agent = { workspace = true }
-pi-extensions = { workspace = true }
+pi-ai = { workspace = true }
+pi-agent-core = { workspace = true }
+pi-tui = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 colored = "3"
-base64 = "0.22"
 image = "0.25"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 url = "2"

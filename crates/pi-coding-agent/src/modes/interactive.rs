@@ -28,7 +28,6 @@ mod selectors;
 
 use selectors::{ModelChoice, SelectorItem, SelectorState, SessionChoice};
 
-const DOUBLE_CTRL_C_WINDOW_MS: u64 = 500;
 const SPINNER_TICK_MS: u64 = 100;
 
 /// Minimum interval between redraws triggered purely by streaming updates.
@@ -491,14 +490,6 @@ fn create_tui_ui_context() -> (
 
 struct AppState {
     model: pi_tui::Model,
-    last_ctrl_c: Instant,
-    /// TS `lastEscapeTime`：空编辑器双击 Esc（500ms 内）触发
-    /// double-escape action（TS 默认弹 tree 选择器；本 port 未实现，
-    /// 见 DEVIATIONS）。
-    last_esc: Instant,
-    /// app::update 产生的 pi-tui Cmd（当前只有补全请求），由 update 收集
-    /// 成 Effect 交给事件循环执行。
-    pending_cmds: Vec<pi_tui::Cmd>,
     quit: bool,
     /// Names of slash commands registered by extensions (snapshot taken at
     /// startup; used to route `/name` to the extension executor).
@@ -542,11 +533,6 @@ impl AppState {
         let model = pi_tui::Model::new(width, height);
         Self {
             model,
-            last_ctrl_c: Instant::now()
-                - std::time::Duration::from_millis(DOUBLE_CTRL_C_WINDOW_MS + 100),
-            last_esc: Instant::now()
-                - std::time::Duration::from_millis(DOUBLE_CTRL_C_WINDOW_MS + 100),
-            pending_cmds: Vec::new(),
             quit: false,
             ext_commands,
             skill_commands,
@@ -726,16 +712,7 @@ fn update(state: &mut AppState, action: Action) -> UpdateOutcome {
                     // requests) — dropping them here would silently lose the
                     // copy-on-select clipboard write.
                     let cmds = app::update(&mut state.model, msg);
-                    effects.extend(cmds.into_iter().filter_map(|cmd| match cmd {
-                        pi_tui::Cmd::RequestCompletion(req) => Some(Effect::RequestCompletion(req)),
-                        pi_tui::Cmd::CopyLastMessage => {
-                            Some(Effect::AgentCommand(AgentCmd::CopyLastMessage))
-                        }
-                        pi_tui::Cmd::CopySelection(text) => {
-                            Some(Effect::AgentCommand(AgentCmd::CopySelection(text)))
-                        }
-                        pi_tui::Cmd::Quit => None,
-                    }));
+                    effects.extend(map_tui_cmds(state, cmds));
                 }
             }
             UpdateOutcome {
@@ -744,29 +721,7 @@ fn update(state: &mut AppState, action: Action) -> UpdateOutcome {
             }
         }
         Action::Key(key) => {
-            let mut effects = handle_key(state, key);
-            // Ctrl+C 连按两次 → app.rs 返回 Cmd::Quit，这里置退出标志
-            // （对齐 TS `handleCtrlC`）。Ctrl+D 的 app.exit 拦截已移除，
-            // 见 DEVIATIONS.md。
-            let mut quit = false;
-            effects.extend(state.pending_cmds.drain(..).filter_map(|cmd| match cmd {
-                pi_tui::Cmd::RequestCompletion(req) => Some(Effect::RequestCompletion(req)),
-                // Ctrl+X（TS `app.message.copy`）→ 和 `/copy` 同一个 agent
-                // 任务路径（读最后一条 assistant 消息 + 写系统剪贴板）。
-                pi_tui::Cmd::CopyLastMessage => {
-                    Some(Effect::AgentCommand(AgentCmd::CopyLastMessage))
-                }
-                pi_tui::Cmd::CopySelection(text) => {
-                    Some(Effect::AgentCommand(AgentCmd::CopySelection(text)))
-                }
-                pi_tui::Cmd::Quit => {
-                    quit = true;
-                    None
-                }
-            }));
-            if quit {
-                state.quit = true;
-            }
+            let effects = handle_key(state, key);
             UpdateOutcome {
                 effects,
                 redraw: true,
@@ -780,6 +735,33 @@ fn update(state: &mut AppState, action: Action) -> UpdateOutcome {
             }
         }
     }
+}
+
+/// Translate commands emitted by the pi-tui state machine into host effects
+/// (and the quit flag). All editor/app-level key state lives in `pi_tui::Model`.
+fn map_tui_cmds(state: &mut AppState, cmds: Vec<pi_tui::Cmd>) -> Vec<Effect> {
+    cmds.into_iter()
+        .filter_map(|cmd| match cmd {
+            pi_tui::Cmd::RequestCompletion(req) => Some(Effect::RequestCompletion(req)),
+            // Ctrl+X（TS `app.message.copy`）→ 和 `/copy` 同一个 agent
+            // 任务路径（读最后一条 assistant 消息 + 写系统剪贴板）。
+            pi_tui::Cmd::CopyLastMessage => Some(Effect::AgentCommand(AgentCmd::CopyLastMessage)),
+            pi_tui::Cmd::CopySelection(text) => {
+                Some(Effect::AgentCommand(AgentCmd::CopySelection(text)))
+            }
+            pi_tui::Cmd::Quit => {
+                state.quit = true;
+                None
+            }
+            pi_tui::Cmd::AbortRun => Some(Effect::Abort),
+            pi_tui::Cmd::AbortRunAndClearQueues(current) => {
+                Some(Effect::AbortAndClearQueues(current))
+            }
+            pi_tui::Cmd::AbortCompaction => Some(Effect::AbortCompaction),
+            pi_tui::Cmd::AbortRetry => Some(Effect::AbortRetry),
+            pi_tui::Cmd::AbortBash => Some(Effect::AgentCommand(AgentCmd::AbortBash)),
+        })
+        .collect()
 }
 
 /// Handle an extension UI request: notifications become system messages,
@@ -920,29 +902,9 @@ fn handle_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> Vec<Effe
     }
 
     match key.code {
-        // Ctrl+C: double press within the window quits; single press clears the
-        // editor (TS `handleCtrlC` → `clearEditor()`). pi-rs additionally aborts
-        // an in-flight run on the single press (TS aborts only via Esc; keeping
-        // the abort is a documented superset, see DEVIATIONS.md).
-        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-            let now = Instant::now();
-            let elapsed = now.duration_since(state.last_ctrl_c).as_millis() as u64;
-            state.last_ctrl_c = now;
-            if elapsed < DOUBLE_CTRL_C_WINDOW_MS {
-                state.quit = true;
-                return vec![];
-            }
-            state.model.input.clear();
-            state.model.completer.deactivate();
-            if state.model.is_streaming || !state.model.active_tools.is_empty() {
-                // Immediate UI feedback; the agent event stream then closes
-                // via Done → MessageEnd → StreamEnd.
-                state.model.is_streaming = false;
-                vec![Effect::Abort]
-            } else {
-                vec![]
-            }
-        }
+        // Ctrl+C / Esc：编辑器级快捷键（双击退出、清空输入、中止 run/压缩/
+        // bash、还原排队消息）完全由 pi-tui 的 `app::update` 状态机处理，
+        // 这里只把返回的 `Cmd` 映射为宿主 Effect（见 `_` 分支）。
         // Ctrl+L: TS `app.model.select` → open the searchable model selector.
         KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
             vec![Effect::AgentCommand(AgentCmd::OpenModelSelector(None))]
@@ -995,63 +957,6 @@ fn handle_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> Vec<Effe
         // NOTE: Ctrl+B is deliberately NOT bound here. TS binds cursorLeft to
         // ctrl+b and aborts bash with Esc, not Ctrl+B; intercepting it swallowed
         // middle-Ctrl+B (cursorLeft) as `AbortBash`.
-        // Esc: TS `onEscape` (never quits — that's double Ctrl+C / /quit):
-        // 1) compacting → abort compaction; 2) streaming/running → interrupt +
-        // restore queued follow-ups; 3) bash running → abort bash; 4) empty editor
-        // double-Esc → tree/fork picker (not ported, see DEVIATIONS) → no-op.
-        KeyCode::Esc => {
-            // 补全弹窗打开时 Esc 只关闭弹窗（app.rs Completer 语义），不
-            // 触发 onEscape 链。
-            if state.model.completer.visible {
-                state.model.completer.deactivate();
-                return vec![];
-            }
-            let now = Instant::now();
-            let elapsed = now.duration_since(state.last_esc).as_millis() as u64;
-            state.last_esc = now;
-            // 自动重试退避中：TS auto_retry_start 把 onEscape 换成
-            // abortRetry（优先于其他分支）。注意压缩/分支摘要的重试倒计时
-            // （esc_aborts=false）不替换 onEscape —— Esc 仍走 abortCompaction。
-            if state
-                .model
-                .retry_status
-                .as_ref()
-                .is_some_and(|r| r.esc_aborts)
-            {
-                return vec![Effect::AbortRetry];
-            }
-            if state.model.is_compacting {
-                // 无锁中止压缩（压缩运行在持有 session 锁的任务里，命令通
-                // 道中止会排在锁后面）。
-                return vec![Effect::AbortCompaction];
-            }
-            if state.model.is_streaming || !state.model.active_tools.is_empty() {
-                // Immediate UI feedback; the agent event stream then closes
-                // via Done → MessageEnd → StreamEnd.
-                state.model.is_streaming = false;
-                // pending 区排队项随即从显示中移除（权威清空由
-                // RestoreQueuedToEditor 里的 clear_all_queues 发出的
-                // QueueUpdate 事件确认）。
-                state.model.pending_steering.clear();
-                state.model.pending_follow_up.clear();
-                // 当前编辑器文本随 effect 带出，用于还原时与队列文本合并
-                // （TS `[queuedText, currentText].join("\n\n")`）。
-                let current = state.model.input.value().to_string();
-                vec![Effect::AbortAndClearQueues(current)]
-            } else if state
-                .model
-                .active_tools
-                .iter()
-                .any(|t| t.name == "bash" && matches!(t.state, pi_tui::app::ToolCallState::Running))
-            {
-                vec![Effect::AgentCommand(AgentCmd::AbortBash)]
-            } else {
-                // 空编辑器双击 Esc（500ms 内）：TS 默认 "tree" 选择器；本
-                // port 未实现 → no-op（不退出、不清编辑器）。
-                let _ = elapsed;
-                vec![]
-            }
-        }
         // Enter: submit or pick the highlighted completion. Shift+Enter inserts a
         // newline; Alt+Enter queues a follow-up (TS `tui.input.newLine` /
         // `app.message.followUp`).
@@ -1170,8 +1075,7 @@ fn handle_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> Vec<Effe
         }
         _ => {
             let cmds = app::update(&mut state.model, pi_tui::Msg::Key(key));
-            state.pending_cmds.extend(cmds);
-            vec![]
+            map_tui_cmds(state, cmds)
         }
     }
 }

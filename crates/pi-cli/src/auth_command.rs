@@ -10,10 +10,10 @@
 //! credentials without refreshing, and `--no-refresh` is accepted for
 //! compatibility.
 
+use pi_ai::providers::register_builtins::register_built_in_api_providers;
 use pi_coding_agent::config::get_auth_path;
 use pi_coding_agent::core::auth_storage::{AuthCredential, AuthStorage};
 use pi_coding_agent::core::model_registry::ModelRegistry;
-use pi_coding_agent::pi_agent_core::pi_ai::providers::register_builtins::register_built_in_api_providers;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthCommandKind {

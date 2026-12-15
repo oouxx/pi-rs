@@ -3,8 +3,8 @@
 //! Provides table-formatted output with context/max-token formatting
 //! and optional fuzzy search filtering.
 
+use pi_ai::types::Model;
 use pi_coding_agent::core::model_registry::ModelRegistry;
-use pi_coding_agent::pi_ai_types::Model;
 
 const EXIT_SUCCESS: i32 = 0;
 
@@ -35,14 +35,14 @@ pub fn format_token_count(count: u64) -> String {
         if mill.fract() == 0.0 {
             format!("{}M", mill as u64)
         } else {
-            format!("{}M", pi_coding_agent::pi_ai_types::to_fixed(mill, 1))
+            format!("{}M", pi_ai::utils::text::to_fixed(mill, 1))
         }
     } else if count >= 1_000 {
         let k = count as f64 / 1_000.0;
         if k.fract() == 0.0 {
             format!("{}K", k as u64)
         } else {
-            format!("{}K", pi_coding_agent::pi_ai_types::to_fixed(k, 1))
+            format!("{}K", pi_ai::utils::text::to_fixed(k, 1))
         }
     } else {
         count.to_string()
@@ -114,10 +114,9 @@ pub async fn list_models(model_registry: &ModelRegistry, search_pattern: Option<
     // substring match over the display name.
     let mut matched: Vec<Model> = match search_pattern {
         Some(pattern) if !pattern.trim().is_empty() => {
-            let indices =
-                pi_coding_agent::pi_tui::fuzzy::fuzzy_filter_indices(&all_models, pattern, |m| {
-                    format!("{} {}", m.provider, m.id)
-                });
+            let indices = pi_tui::fuzzy::fuzzy_filter_indices(&all_models, pattern, |m| {
+                format!("{} {}", m.provider, m.id)
+            });
             indices
                 .into_iter()
                 .map(|(i, _)| all_models[i].clone())
@@ -197,7 +196,7 @@ mod tests {
     use pi_coding_agent::core::model_registry::ModelRegistry;
 
     fn sample_models() -> Vec<Model> {
-        pi_coding_agent::pi_agent_core::pi_ai::providers::register_builtins::register_built_in_api_providers();
+        pi_ai::providers::register_builtins::register_built_in_api_providers();
         ModelRegistry::builtin_models_list()
     }
 

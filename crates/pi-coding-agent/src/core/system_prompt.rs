@@ -291,10 +291,10 @@ pub fn build_system_prompt(options: &BuildSystemPromptOptions) -> String {
 #[must_use]
 pub fn build_system_prompt_message(
     options: &BuildSystemPromptOptions,
-) -> crate::pi_agent_core::types::AgentMessage {
+) -> pi_agent_core::types::AgentMessage {
     let (content, sections) = build_system_prompt_state(options);
-    crate::pi_agent_core::types::AgentMessage::System {
-        content: crate::pi_agent_core::pi_ai_types::SystemContent::Text(content),
+    pi_agent_core::types::AgentMessage::System {
+        content: pi_agent_core::pi_ai_types::SystemContent::Text(content),
         sections,
         tools_added: None,
         tools_removed: None,
@@ -415,7 +415,7 @@ mod tests {
         };
         assert_eq!(build_system_prompt(&opts), "exact");
         match build_system_prompt_message(&opts) {
-            crate::pi_agent_core::types::AgentMessage::System { sections, .. } => {
+            pi_agent_core::types::AgentMessage::System { sections, .. } => {
                 assert!(sections.is_none());
             }
             other => panic!("expected system, got {other:?}"),

@@ -325,6 +325,17 @@ pub enum Cmd {
     /// 复制当前 app-owned 选区（copy-on-select 松手 / Ctrl+X preferSelection）。
     /// 宿主写系统剪贴板并回显三态结果。
     CopySelection(String),
+    /// Ctrl+C 单次按下且 run 进行中：清空编辑器后由宿主中止当前 run。
+    AbortRun,
+    /// Esc 在流式/工具运行中按下（参数为按下时编辑器文本）：由宿主清空
+    /// 排队消息并中止 run，再把排队文本还原回编辑器。
+    AbortRunAndClearQueues(String),
+    /// Esc 在压缩进行中按下：由宿主无锁中止压缩。
+    AbortCompaction,
+    /// Esc 在自动重试退避中按下：由宿主中止退避。
+    AbortRetry,
+    /// Esc 在 bash 工具运行中按下：由宿主中止 bash。
+    AbortBash,
 }
 
 /// Cumulative token/cost totals for the footer stats line (TS
@@ -2162,6 +2173,8 @@ fn handle_key(model: &mut Model, key: KeyEvent) -> Vec<Cmd> {
         }
         // Ctrl+C: app.clear（对齐 TS `handleCtrlC`）——500ms 内连按两次退出，
         // 否则清空编辑器并关闭补全弹窗（TS setText 会 cancelAutocomplete）。
+        // 单次按下时若 run 仍在进行，额外请求宿主中止（pi-rs 超集，见
+        // DEVIATIONS.md）。
         if key.code == KeyCode::Char('c')
             && key.modifiers == crossterm::event::KeyModifiers::CONTROL
         {
@@ -2177,6 +2190,37 @@ fn handle_key(model: &mut Model, key: KeyEvent) -> Vec<Cmd> {
             model.last_ctrl_c = Some(now);
             model.input.clear();
             model.completer.deactivate();
+            if model.is_streaming || !model.active_tools.is_empty() {
+                model.is_streaming = false;
+                return vec![Cmd::AbortRun];
+            }
+            return vec![];
+        }
+        // Esc（TS `onEscape`，永不退出）：自动重试退避 → 中止退避；压缩中 →
+        // 中止压缩；流式/工具运行 → 中止 run 并还原排队消息；bash 运行 →
+        // 中止 bash；空闲 → no-op（默认 tree/fork 选择器未实现，见
+        // DEVIATIONS.md）。补全弹窗打开时已在上方优先处理。
+        if key.code == KeyCode::Esc {
+            if model.retry_status.as_ref().is_some_and(|r| r.esc_aborts) {
+                return vec![Cmd::AbortRetry];
+            }
+            if model.is_compacting {
+                return vec![Cmd::AbortCompaction];
+            }
+            if model.is_streaming || !model.active_tools.is_empty() {
+                model.is_streaming = false;
+                model.pending_steering.clear();
+                model.pending_follow_up.clear();
+                let current = model.input.value().to_string();
+                return vec![Cmd::AbortRunAndClearQueues(current)];
+            }
+            if model
+                .active_tools
+                .iter()
+                .any(|t| t.name == "bash" && matches!(t.state, ToolCallState::Running))
+            {
+                return vec![Cmd::AbortBash];
+            }
             return vec![];
         }
         // Ctrl+D: the app.exit intercept is gone (see DEVIATIONS.md); falls

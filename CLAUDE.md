@@ -38,10 +38,27 @@ ts源码在当前项目根目录的同级pi目录下
 **依赖方向固定为单向，禁止反向依赖：**
 
 ```
-pi-ai  ←  pi-agent-core  ←  pi-coding-agent  ←  pi-tui
+pi-ai  ←  pi-agent-core  ←  pi-coding-agent  ←  pi-cli
+          ↑                       ↑
+     pi-extension-api          pi-tui
+          ↑
+     pi-extensions
+
+pi-mcp（独立，不依赖其他内部 crate）
 ```
 
-`pi-ai` 不应该知道 `pi-agent-core` 的存在，以此类推。
+实际 Cargo 依赖边：
+
+- `pi-ai`：无内部依赖（所有 crate 的公共底层）。
+- `pi-agent-core` → `pi-ai`。
+- `pi-extension-api` → `pi-ai`；`pi-extensions` → `pi-extension-api`。
+- `pi-coding-agent` → `pi-agent-core`、`pi-ai`、`pi-extension-api`、`pi-extensions`、`pi-tui`，以及可选 feature `mcp` 下的 `pi-mcp`。
+- `pi-cli` → `pi-coding-agent`、`pi-ai`、`pi-agent-core`、`pi-tui`。
+- `pi-mcp` 不依赖其他内部 crate。
+
+`pi-tui` 是底层通用 UI 库（Model/Msg/update/view 状态机 + 渲染控件），由 `pi-coding-agent` 的交互模式消费；它不得依赖 `pi-coding-agent` / `pi-cli`。`pi-ai` 不应该知道 `pi-agent-core` 的存在，以此类推。
+
+**禁止通过 re-export 隐藏依赖**：下游 crate 需要的 crate 必须直接在自身 `Cargo.toml` 声明并直接 `use`，不再走 `pi_coding_agent::pi_agent_core::...` 这类穿透路径。
 
 ---
 

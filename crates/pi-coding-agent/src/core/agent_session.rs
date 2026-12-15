@@ -205,6 +205,25 @@ impl SessionListenerRegistry {
 }
 
 /// Publishes a session event to every bound listener.
+fn notify_session_listeners(batch: Vec<AgentSessionEventListener>, event: AgentSessionEvent) {
+    let total = batch.len();
+    let mut pending = Some(event);
+    for (idx, listener) in batch.into_iter().enumerate() {
+        let ev = if idx + 1 == total {
+            match pending.take() {
+                Some(e) => e,
+                None => break,
+            }
+        } else {
+            match pending.as_ref() {
+                Some(e) => e.clone(),
+                None => break,
+            }
+        };
+        listener(ev);
+    }
+}
+
 fn emit_session_event(
     listeners: &Arc<std::sync::Mutex<SessionListenerRegistry>>,
     event: AgentSessionEvent,
@@ -215,9 +234,7 @@ fn emit_session_event(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         listeners.iter().cloned().collect::<Vec<_>>()
     };
-    for listener in batch {
-        listener(event.clone());
-    }
+    notify_session_listeners(batch, event);
 }
 
 /// Report a boundary handler that asked to continue without a runnable model
@@ -2178,9 +2195,9 @@ impl AgentSession {
                         };
                         Some(pi_agent_core::types::AgentRequestUpdate {
                             context: Some(pi_agent_core::types::AgentContext {
-                                system_prompt: request.context.system_prompt,
+                                system_prompt: request.context.system_prompt.clone(),
                                 messages,
-                                tools: request.context.tools,
+                                tools: request.context.tools.clone(),
                             }),
                             ..Default::default()
                         })
@@ -3108,9 +3125,7 @@ impl AgentSession {
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     l.iter().cloned().collect()
                                 };
-                                for listener in batch {
-                                    listener(evt.clone());
-                                }
+                                notify_session_listeners(batch, evt);
                             } else {
                                 // Check follow-up queue
                                 let evt = {
@@ -3138,9 +3153,7 @@ impl AgentSession {
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         l.iter().cloned().collect()
                                     };
-                                    for listener in batch {
-                                        listener(evt.clone());
-                                    }
+                                    notify_session_listeners(batch, evt);
                                 }
                             }
                         }
@@ -3399,9 +3412,7 @@ impl AgentSession {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         l.iter().cloned().collect::<Vec<_>>()
                     };
-                    for listener in batch {
-                        listener(session_event.clone());
-                    }
+                    notify_session_listeners(batch, session_event);
                 }
 
                 // A turn ends after its assistant message and every tool result, so
@@ -3477,9 +3488,7 @@ impl AgentSession {
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         l.iter().cloned().collect()
                                     };
-                                    for listener in &batch {
-                                        listener(evt.clone());
-                                    }
+                                    notify_session_listeners(batch, evt);
                                     *_retry
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
@@ -6795,9 +6804,7 @@ References are relative to {}.
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         l.iter().cloned().collect::<Vec<_>>()
                     };
-                    for listener in batch {
-                        listener(evt.clone());
-                    }
+                    notify_session_listeners(batch, evt);
                 },
             )),
             on_retry_attempt_start: Some(Arc::new(move || {
@@ -6811,9 +6818,7 @@ References are relative to {}.
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     l.iter().cloned().collect::<Vec<_>>()
                 };
-                for listener in batch {
-                    listener(evt.clone());
-                }
+                notify_session_listeners(batch, evt);
             })),
             on_retry_finished: Some(Arc::new(move |_, _, _| {
                 let evt = AgentSessionEvent::SummarizationRetryFinished {};
@@ -6823,9 +6828,7 @@ References are relative to {}.
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     l.iter().cloned().collect::<Vec<_>>()
                 };
-                for listener in batch {
-                    listener(evt.clone());
-                }
+                notify_session_listeners(batch, evt);
             })),
         }
     }
@@ -7522,9 +7525,7 @@ impl AgentSession {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     l.iter().cloned().collect::<Vec<_>>()
                 };
-                for listener in batch {
-                    listener(evt.clone());
-                }
+                notify_session_listeners(batch, evt);
             })
         };
         let options = BashExecutorOptions {

@@ -238,6 +238,10 @@ impl ListenerRegistry {
     fn iter(&self) -> impl Iterator<Item = &AgentEventListener> {
         self.listeners.iter().map(|(_, listener)| listener)
     }
+
+    fn len(&self) -> usize {
+        self.listeners.len()
+    }
 }
 
 /// Handle returned by [`Agent::subscribe`]. Call `unsubscribe()` to stop
@@ -1227,15 +1231,30 @@ impl Agent {
                     .await
                     .as_ref()
                     .and_then(|run| run.signal.clone());
+                let is_agent_end = matches!(&event, AgentEvent::AgentEnd { .. });
                 let listeners_guard = listeners.read().await;
-                for listener in listeners_guard.iter() {
-                    listener(event.clone(), signal.clone()).await;
+                let total = listeners_guard.len();
+                let mut pending_event = Some(event);
+                for (idx, listener) in listeners_guard.iter().enumerate() {
+                    let is_last = idx + 1 == total;
+                    let ev = if is_last {
+                        match pending_event.take() {
+                            Some(e) => e,
+                            None => break,
+                        }
+                    } else {
+                        match pending_event.as_ref() {
+                            Some(e) => e.clone(),
+                            None => break,
+                        }
+                    };
+                    listener(ev, signal.clone()).await;
                 }
                 drop(listeners_guard);
 
                 // Only after every `agent_end` listener settled does the run
                 // become idle (v0.87.1 `finishRun()`).
-                if matches!(&event, AgentEvent::AgentEnd { .. }) {
+                if is_agent_end {
                     state.write().await.is_streaming = false;
                     idle_notify.notify_waiters();
                 }
@@ -1522,11 +1541,11 @@ mod tests {
                 arguments: serde_json::json!({}),
             },
             args: serde_json::json!({}),
-            context: AgentContext {
+            context: std::sync::Arc::new(AgentContext {
                 system_prompt: "sys".into(),
                 messages: vec![],
                 tools: None,
-            },
+            }),
         };
 
         // 1. A blocking outer hook must surface its block and NOT run the

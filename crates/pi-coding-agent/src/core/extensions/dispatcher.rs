@@ -747,11 +747,11 @@ mod tests {
                 arguments: serde_json::json!({"path": "/tmp/test.txt"}),
             },
             args: serde_json::json!({"path": "/tmp/test.txt"}),
-            context: pi_agent_core::types::AgentContext {
+            context: std::sync::Arc::new(pi_agent_core::types::AgentContext {
                 system_prompt: String::new(),
                 messages: vec![],
                 tools: None,
-            },
+            }),
         };
 
         let payload = tool_call_payload(&ctx);

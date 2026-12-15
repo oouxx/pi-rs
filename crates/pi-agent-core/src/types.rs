@@ -437,7 +437,9 @@ pub struct BeforeToolCallContext {
     pub assistant_message: AgentMessage,
     pub tool_call: AgentToolCall,
     pub args: serde_json::Value,
-    pub context: AgentContext,
+    /// Shared transcript snapshot (cheap to clone across tool calls instead of
+    /// deep-copying every message per hook invocation).
+    pub context: std::sync::Arc<AgentContext>,
 }
 
 pub struct AfterToolCallContext {
@@ -446,7 +448,8 @@ pub struct AfterToolCallContext {
     pub args: serde_json::Value,
     pub result: AgentToolResult<serde_json::Value>,
     pub is_error: bool,
-    pub context: AgentContext,
+    /// Shared transcript snapshot (see [`BeforeToolCallContext::context`]).
+    pub context: std::sync::Arc<AgentContext>,
 }
 
 /// Context passed to completed-turn callbacks (TS `AgentTurnContext`).
@@ -475,7 +478,7 @@ pub type PrepareNextTurnContext = AgentTurnContext;
 /// request (TS `PrepareRequestContext`).
 #[derive(Clone)]
 pub struct PrepareRequestContext {
-    pub context: AgentContext,
+    pub context: std::sync::Arc<AgentContext>,
     pub model: Model,
     pub thinking_level: ThinkingLevel,
 }

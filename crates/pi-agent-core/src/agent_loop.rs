@@ -93,7 +93,7 @@ fn prepare_tool_call_arguments(
 }
 
 async fn prepare_tool_call(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AgentMessage,
     tool_call: &AgentToolCall,
     before_tool_call: &Option<BeforeToolCallFn>,
@@ -139,7 +139,7 @@ async fn prepare_tool_call(
             assistant_message: assistant_message.clone(),
             tool_call: tool_call.clone(),
             args: validated_args.clone(),
-            context: current_context.clone(),
+            context: Arc::clone(current_context),
         };
         let result = before_fn(ctx, signal.clone()).await;
         // v0.87.1 checks the signal immediately after the before hook: an
@@ -276,7 +276,7 @@ async fn execute_prepared_tool_call(
 }
 
 async fn finalize_executed_tool_call(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AgentMessage,
     tool_call: &AgentToolCall,
     args: &serde_json::Value,
@@ -294,7 +294,7 @@ async fn finalize_executed_tool_call(
             args: args.clone(),
             result: result.clone(),
             is_error,
-            context: current_context.clone(),
+            context: Arc::clone(current_context),
         };
         if let Some(after_result) = after_fn(ctx, signal.clone()).await {
             let content_replaced = after_result.content.is_some();
@@ -351,7 +351,7 @@ fn create_tool_result_message(finalized: &FinalizedToolCallOutcome) -> AgentMess
 }
 
 async fn execute_tool_calls_sequential(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AgentMessage,
     tool_calls: &[AgentToolCall],
     before_tool_call: &Option<BeforeToolCallFn>,
@@ -437,7 +437,7 @@ async fn execute_tool_calls_sequential(
 }
 
 async fn execute_tool_calls_parallel(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AgentMessage,
     tool_calls: &[AgentToolCall],
     before_tool_call: &Option<BeforeToolCallFn>,
@@ -633,7 +633,7 @@ async fn fail_tool_calls_from_truncated_message(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_tool_calls(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AgentMessage,
     tool_calls: &[AgentToolCall],
     tool_execution: ToolExecutionMode,
@@ -1227,14 +1227,14 @@ pub async fn run_agent_loop(
         .await;
     }
     base_messages.extend(initial_messages);
-    let mut current_context = AgentContext {
+    let current_context = AgentContext {
         system_prompt,
         messages: base_messages,
         tools,
     };
 
     run_loop(
-        &mut current_context,
+        current_context,
         &mut new_messages,
         config,
         signal,
@@ -1278,7 +1278,7 @@ pub async fn run_agent_loop_continue(
     emit(AgentEvent::TurnStart).await;
 
     run_loop(
-        &mut current_context,
+        current_context,
         &mut new_messages,
         config,
         signal,
@@ -1359,12 +1359,12 @@ pub fn agent_loop_continue(
 /// a returned thinking level of `off` clears `reasoning`.
 fn apply_request_update(
     update: AgentRequestUpdate,
-    current_context: &mut AgentContext,
+    current_context: &mut Arc<AgentContext>,
     config_model: &mut Model,
     config_reasoning: &mut Option<ThinkingLevel>,
 ) {
     if let Some(ctx) = update.context {
-        *current_context = ctx;
+        *current_context = Arc::new(ctx);
     }
     if let Some(model) = update.model {
         *config_model = model;
@@ -1379,13 +1379,14 @@ fn apply_request_update(
 }
 
 async fn run_loop(
-    current_context: &mut AgentContext,
+    current_context: AgentContext,
     new_messages: &mut Vec<AgentMessage>,
     initial_config: &AgentLoopConfig,
     signal: &Option<tokio::sync::watch::Receiver<bool>>,
     emit: &AgentEventSink,
     stream_fn: &StreamFn,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut current_context = Arc::new(current_context);
     let mut config_model = initial_config.model.clone();
     let mut config_reasoning = initial_config.reasoning.clone();
     let mut explicit_continuation = false;
@@ -1417,7 +1418,7 @@ async fn run_loop(
                             prepare_next_turn(completed_turn, signal.clone()).await
                         {
                             if let Some(ctx) = update.context {
-                                *current_context = ctx;
+                                current_context = Arc::new(ctx);
                             }
                             prepared_messages = update.messages.unwrap_or_default();
                             if let Some(m) = update.model {
@@ -1465,7 +1466,9 @@ async fn run_loop(
                         message: message.clone(),
                     })
                     .await;
-                    current_context.messages.push(message.clone());
+                    Arc::make_mut(&mut current_context)
+                        .messages
+                        .push(message.clone());
                     new_messages.push(message);
                 }
             }
@@ -1476,7 +1479,7 @@ async fn run_loop(
             if let Some(prepare_request) = &initial_config.prepare_request {
                 let request_update = prepare_request(
                     PrepareRequestContext {
-                        context: current_context.clone(),
+                        context: Arc::clone(&current_context),
                         model: config_model.clone(),
                         thinking_level: config_reasoning
                             .clone()
@@ -1488,7 +1491,7 @@ async fn run_loop(
                 if let Some(update) = request_update {
                     apply_request_update(
                         update,
-                        current_context,
+                        &mut current_context,
                         &mut config_model,
                         &mut config_reasoning,
                     );
@@ -1525,7 +1528,7 @@ async fn run_loop(
             };
 
             let message = stream_assistant_response(
-                current_context,
+                Arc::make_mut(&mut current_context),
                 &config_model,
                 config_reasoning.clone(),
                 stream_fn,
@@ -1549,7 +1552,7 @@ async fn run_loop(
                         let completed_turn = AgentTurnContext {
                             message: agent_msg.clone(),
                             tool_results: Vec::new(),
-                            context: current_context.clone(),
+                            context: (*current_context).clone(),
                             new_messages: new_messages.clone(),
                         };
                         let _ = finish_turn(completed_turn, signal.clone()).await;
@@ -1579,7 +1582,7 @@ async fn run_loop(
                     fail_tool_calls_from_truncated_message(&tool_calls, emit).await
                 } else {
                     execute_tool_calls(
-                        current_context,
+                        &current_context,
                         &agent_msg,
                         &tool_calls,
                         initial_config.tool_execution,
@@ -1592,7 +1595,9 @@ async fn run_loop(
                 };
 
                 for msg in &batch.messages {
-                    current_context.messages.push(msg.clone());
+                    Arc::make_mut(&mut current_context)
+                        .messages
+                        .push(msg.clone());
                     new_messages.push(msg.clone());
                 }
 
@@ -1613,7 +1618,7 @@ async fn run_loop(
                 (need_finish_turn || need_prepare_next_turn).then(|| AgentTurnContext {
                     message: agent_msg.clone(),
                     tool_results: tool_results.clone(),
-                    context: current_context.clone(),
+                    context: (*current_context).clone(),
                     new_messages: new_messages.clone(),
                 });
 
@@ -1988,12 +1993,12 @@ mod tests {
         }
     }
 
-    fn dummy_context(tools: Vec<Arc<DynTool>>) -> AgentContext {
-        AgentContext {
+    fn dummy_context(tools: Vec<Arc<DynTool>>) -> Arc<AgentContext> {
+        Arc::new(AgentContext {
             system_prompt: String::new(),
             messages: vec![],
             tools: Some(tools),
-        }
+        })
     }
 
     #[allow(clippy::type_complexity)]
@@ -2203,7 +2208,7 @@ mod tests {
 
         run_agent_loop(
             vec![],
-            dummy_context(vec![]),
+            (*dummy_context(vec![])).clone(),
             &config,
             &dummy_event_sink(),
             &None,

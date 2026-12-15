@@ -1614,7 +1614,7 @@ async fn stream_anthropic_inner(
     } else {
         None
     };
-    let mut output = AssistantMessage {
+    let mut output = crate::types::SharedPartial::new(AssistantMessage {
         provider_thinking_level,
         content: vec![],
         api: model.api.clone(),
@@ -1631,10 +1631,10 @@ async fn stream_anthropic_inner(
         timestamp: chrono::Utc::now().timestamp_millis(),
 
         deferred: None,
-    };
+    });
 
     let _ = tx.send(AssistantMessageEvent::Start {
-        partial: output.clone(),
+        partial: output.arc(),
     });
 
     // The body borrows `output`; a stream error is caught after the block so
@@ -1686,7 +1686,7 @@ async fn stream_anthropic_inner(
                     );
                     let _ = tx.send(AssistantMessageEvent::Error {
                         reason: StopReason::Error,
-                        error: output.clone(),
+                        error: output.snapshot(),
                     });
                     return Ok(());
                 }
@@ -1696,7 +1696,7 @@ async fn stream_anthropic_inner(
                 output.error_message = Some("Request was aborted".to_string());
                 let _ = tx.send(AssistantMessageEvent::Error {
                     reason: StopReason::Aborted,
-                    error: output.clone(),
+                    error: output.snapshot(),
                 });
                 return Ok(());
             }
@@ -1764,7 +1764,7 @@ async fn stream_anthropic_inner(
                     });
                     let _ = tx.send(AssistantMessageEvent::TextStart {
                         content_index: content_idx,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
                 AnthropicContentBlockStart::Thinking { .. } => {
@@ -1782,7 +1782,7 @@ async fn stream_anthropic_inner(
                     });
                     let _ = tx.send(AssistantMessageEvent::ThinkingStart {
                         content_index: content_idx,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
                 AnthropicContentBlockStart::RedactedThinking { data } => {
@@ -1800,7 +1800,7 @@ async fn stream_anthropic_inner(
                     });
                     let _ = tx.send(AssistantMessageEvent::ThinkingStart {
                         content_index: content_idx,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
                 AnthropicContentBlockStart::ToolUse {
@@ -1822,7 +1822,7 @@ async fn stream_anthropic_inner(
                     });
                     let _ = tx.send(AssistantMessageEvent::ToolCallStart {
                         content_index: content_idx,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             },
@@ -1841,7 +1841,7 @@ async fn stream_anthropic_inner(
                             let _ = tx.send(AssistantMessageEvent::TextDelta {
                                 content_index: bi.index,
                                 delta: text,
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                         AnthropicContentDelta::ThinkingDelta { thinking } => {
@@ -1856,7 +1856,7 @@ async fn stream_anthropic_inner(
                             let _ = tx.send(AssistantMessageEvent::ThinkingDelta {
                                 content_index: bi.index,
                                 delta: thinking,
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                         AnthropicContentDelta::SignatureDelta { signature } => {
@@ -1885,7 +1885,7 @@ async fn stream_anthropic_inner(
                             let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                                 content_index: bi.index,
                                 delta: partial_json,
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                     }
@@ -1899,14 +1899,14 @@ async fn stream_anthropic_inner(
                             let _ = tx.send(AssistantMessageEvent::TextEnd {
                                 content_index: bi.index,
                                 content: text.clone(),
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                         ContentBlock::Thinking { thinking, .. } => {
                             let _ = tx.send(AssistantMessageEvent::ThinkingEnd {
                                 content_index: bi.index,
                                 content: thinking.clone(),
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                         ContentBlock::ToolCall {
@@ -1923,7 +1923,7 @@ async fn stream_anthropic_inner(
                             let _ = tx.send(AssistantMessageEvent::ToolCallEnd {
                                 content_index: bi.index,
                                 tool_call,
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                         ContentBlock::Image { .. } => {}
@@ -1992,7 +1992,7 @@ async fn stream_anthropic_inner(
             output.error_message = Some("Request was aborted".to_string());
             let _ = tx.send(AssistantMessageEvent::Error {
                 reason: StopReason::Aborted,
-                error: output.clone(),
+                error: output.snapshot(),
             });
             return Ok(());
         }
@@ -2007,12 +2007,12 @@ async fn stream_anthropic_inner(
         output.stop_reason = StopReason::Error;
         let _ = tx.send(AssistantMessageEvent::Error {
             reason: StopReason::Error,
-            error: output.clone(),
+            error: output.snapshot(),
         });
     } else {
         let _ = tx.send(AssistantMessageEvent::Done {
             reason: output.stop_reason.clone(),
-            message: output.clone(),
+            message: output.snapshot(),
         });
     }
 
@@ -2033,7 +2033,7 @@ async fn stream_anthropic_inner(
         output.error_message = Some(error.to_string());
         let _ = tx.send(AssistantMessageEvent::Error {
             reason: output.stop_reason.clone(),
-            error: output,
+            error: output.snapshot(),
         });
     }
     Ok(())

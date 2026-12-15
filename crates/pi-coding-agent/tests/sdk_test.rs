@@ -289,7 +289,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                     Box::new(event_stream.map(|event| match event {
                         pi_agent_core::pi_ai::types::AssistantMessageEvent::Start { partial } => {
                             AssistantMessageEvent::Start {
-                                partial: convert_msg(partial),
+                                partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                             }
                         }
                         pi_agent_core::pi_ai::types::AssistantMessageEvent::TextStart {
@@ -297,7 +297,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                             partial,
                         } => AssistantMessageEvent::TextStart {
                             content_index,
-                            partial: convert_msg(partial),
+                            partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                         },
                         pi_agent_core::pi_ai::types::AssistantMessageEvent::TextDelta {
                             content_index,
@@ -306,7 +306,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                         } => AssistantMessageEvent::TextDelta {
                             content_index,
                             delta,
-                            partial: convert_msg(partial),
+                            partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                         },
                         pi_agent_core::pi_ai::types::AssistantMessageEvent::TextEnd {
                             content_index,
@@ -315,7 +315,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                         } => AssistantMessageEvent::TextEnd {
                             content_index,
                             content,
-                            partial: convert_msg(partial),
+                            partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                         },
                         pi_agent_core::pi_ai::types::AssistantMessageEvent::Done {
                             reason,
@@ -346,7 +346,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                                 partial,
                             } => AssistantMessageEvent::ThinkingStart {
                                 content_index,
-                                partial: convert_msg(partial),
+                                partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                             },
                             pi_agent_core::pi_ai::types::AssistantMessageEvent::ThinkingDelta {
                                 content_index,
@@ -355,7 +355,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                             } => AssistantMessageEvent::ThinkingDelta {
                                 content_index,
                                 delta,
-                                partial: convert_msg(partial),
+                                partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                             },
                             pi_agent_core::pi_ai::types::AssistantMessageEvent::ThinkingEnd {
                                 content_index,
@@ -364,14 +364,14 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                             } => AssistantMessageEvent::ThinkingEnd {
                                 content_index,
                                 content,
-                                partial: convert_msg(partial),
+                                partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                             },
                             pi_agent_core::pi_ai::types::AssistantMessageEvent::ToolCallStart {
                                 content_index,
                                 partial,
                             } => AssistantMessageEvent::ToolCallStart {
                                 content_index,
-                                partial: convert_msg(partial),
+                                partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                             },
                             pi_agent_core::pi_ai::types::AssistantMessageEvent::ToolCallDelta {
                                 content_index,
@@ -380,7 +380,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                             } => AssistantMessageEvent::ToolCallDelta {
                                 content_index,
                                 delta,
-                                partial: convert_msg(partial),
+                                partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                             },
                             pi_agent_core::pi_ai::types::AssistantMessageEvent::ToolCallEnd {
                                 content_index,
@@ -396,7 +396,7 @@ fn make_openrouter_stream_fn(api_key: &str) -> StreamFn {
                                     thought_signature: None,
                                     namespace: None,
                                 },
-                                partial: convert_msg(partial),
+                                partial: std::sync::Arc::new(convert_msg((*partial).clone())),
                             },
                             _ => AssistantMessageEvent::Error {
                                 reason: StopReason::Error,

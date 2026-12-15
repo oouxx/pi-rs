@@ -67,31 +67,31 @@ fn final_msg(text: &str, stop: StopReason) -> AssistantMessage {
 async fn test_stream_text_delta_accumulates() {
     let events = vec![
         AssistantMessageEvent::Start {
-            partial: partial_msg(""),
+            partial: std::sync::Arc::new(partial_msg("")),
         },
         AssistantMessageEvent::TextStart {
             content_index: 0,
-            partial: partial_msg(""),
+            partial: std::sync::Arc::new(partial_msg("")),
         },
         AssistantMessageEvent::TextDelta {
             content_index: 0,
             delta: "Hel".into(),
-            partial: partial_msg("Hel"),
+            partial: std::sync::Arc::new(partial_msg("Hel")),
         },
         AssistantMessageEvent::TextDelta {
             content_index: 0,
             delta: "lo ".into(),
-            partial: partial_msg("Hello "),
+            partial: std::sync::Arc::new(partial_msg("Hello ")),
         },
         AssistantMessageEvent::TextDelta {
             content_index: 0,
             delta: "world".into(),
-            partial: partial_msg("Hello world"),
+            partial: std::sync::Arc::new(partial_msg("Hello world")),
         },
         AssistantMessageEvent::TextEnd {
             content_index: 0,
             content: "Hello world".into(),
-            partial: partial_msg("Hello world"),
+            partial: std::sync::Arc::new(partial_msg("Hello world")),
         },
         AssistantMessageEvent::Done {
             reason: StopReason::Stop,
@@ -123,11 +123,11 @@ async fn test_stream_preserves_final_text_content() {
 
     let mut events: Vec<AssistantMessageEvent> = vec![
         AssistantMessageEvent::Start {
-            partial: partial_msg(""),
+            partial: std::sync::Arc::new(partial_msg("")),
         },
         AssistantMessageEvent::TextStart {
             content_index: 0,
-            partial: partial_msg(""),
+            partial: std::sync::Arc::new(partial_msg("")),
         },
     ];
 
@@ -137,14 +137,14 @@ async fn test_stream_preserves_final_text_content() {
         events.push(AssistantMessageEvent::TextDelta {
             content_index: 0,
             delta: (*delta).to_string(),
-            partial: partial_msg(&accumulated),
+            partial: std::sync::Arc::new(partial_msg(&accumulated)),
         });
     }
 
     events.push(AssistantMessageEvent::TextEnd {
         content_index: 0,
         content: accumulated.clone(),
-        partial: partial_msg(&accumulated),
+        partial: std::sync::Arc::new(partial_msg(&accumulated)),
     });
     events.push(AssistantMessageEvent::Done {
         reason: StopReason::Stop,
@@ -169,57 +169,59 @@ async fn test_stream_thinking_then_text() {
     };
 
     let events = vec![
-        AssistantMessageEvent::Start { partial: empty() },
+        AssistantMessageEvent::Start {
+            partial: std::sync::Arc::new(empty()),
+        },
         AssistantMessageEvent::ThinkingStart {
             content_index: 0,
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Thinking {
                     thinking: String::new(),
                     thinking_signature: None,
                     redacted: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ThinkingDelta {
             content_index: 0,
             delta: "Let me think".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Thinking {
                     thinking: "Let me think".into(),
                     thinking_signature: None,
                     redacted: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ThinkingDelta {
             content_index: 0,
             delta: " about this...".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Thinking {
                     thinking: "Let me think about this...".into(),
                     thinking_signature: None,
                     redacted: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ThinkingEnd {
             content_index: 0,
             content: "Let me think about this...".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Thinking {
                     thinking: "Let me think about this...".into(),
                     thinking_signature: Some("sig123".into()),
                     redacted: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::TextStart {
             content_index: 1,
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![
                     ContentBlock::Thinking {
                         thinking: "Let me think about this...".into(),
@@ -232,12 +234,12 @@ async fn test_stream_thinking_then_text() {
                     },
                 ],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::TextDelta {
             content_index: 1,
             delta: "Here is the ".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![
                     ContentBlock::Thinking {
                         thinking: "Let me think about this...".into(),
@@ -250,12 +252,12 @@ async fn test_stream_thinking_then_text() {
                     },
                 ],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::TextDelta {
             content_index: 1,
             delta: "answer.".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![
                     ContentBlock::Thinking {
                         thinking: "Let me think about this...".into(),
@@ -268,12 +270,12 @@ async fn test_stream_thinking_then_text() {
                     },
                 ],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::TextEnd {
             content_index: 1,
             content: "Here is the answer.".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![
                     ContentBlock::Thinking {
                         thinking: "Let me think about this...".into(),
@@ -286,7 +288,7 @@ async fn test_stream_thinking_then_text() {
                     },
                 ],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::Done {
             reason: StopReason::Stop,
@@ -330,33 +332,33 @@ async fn test_stream_thinking_then_text() {
 async fn test_stream_tool_call() {
     let events = vec![
         AssistantMessageEvent::Start {
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ToolCallStart {
             content_index: 0,
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ToolCallDelta {
             content_index: 0,
             delta: "{\"pa".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ToolCallDelta {
             content_index: 0,
             delta: "th\": \"/tmp/x\"}".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ToolCallEnd {
             content_index: 0,
@@ -365,7 +367,7 @@ async fn test_stream_tool_call() {
                 "read_file".into(),
                 serde_json::json!({"path": "/tmp/x"}),
             ),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::ToolCall {
                     id: "call_1".into(),
                     name: "read_file".into(),
@@ -374,7 +376,7 @@ async fn test_stream_tool_call() {
                     namespace: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::Done {
             reason: StopReason::ToolUse,
@@ -435,7 +437,7 @@ async fn test_stream_error_returns_error_message() {
 
     let events = vec![
         AssistantMessageEvent::Start {
-            partial: partial_msg(""),
+            partial: std::sync::Arc::new(partial_msg("")),
         },
         AssistantMessageEvent::Error {
             reason: StopReason::Error,
@@ -465,53 +467,53 @@ async fn test_stream_empty_returns_error() {
 async fn test_stream_text_then_tool_call() {
     let events = vec![
         AssistantMessageEvent::Start {
-            partial: partial_msg(""),
+            partial: std::sync::Arc::new(partial_msg("")),
         },
         AssistantMessageEvent::TextStart {
             content_index: 0,
-            partial: partial_msg(""),
+            partial: std::sync::Arc::new(partial_msg("")),
         },
         AssistantMessageEvent::TextDelta {
             content_index: 0,
             delta: "Let me search for that. ".into(),
-            partial: partial_msg("Let me search for that. "),
+            partial: std::sync::Arc::new(partial_msg("Let me search for that. ")),
         },
         AssistantMessageEvent::TextEnd {
             content_index: 0,
             content: "Let me search for that. ".into(),
-            partial: partial_msg("Let me search for that. "),
+            partial: std::sync::Arc::new(partial_msg("Let me search for that. ")),
         },
         AssistantMessageEvent::ToolCallStart {
             content_index: 1,
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Text {
                     text: "Let me search for that. ".into(),
                     text_signature: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ToolCallDelta {
             content_index: 1,
             delta: "{\"que".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Text {
                     text: "Let me search for that. ".into(),
                     text_signature: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ToolCallDelta {
             content_index: 1,
             delta: "ry\": \"rust\"}".into(),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![ContentBlock::Text {
                     text: "Let me search for that. ".into(),
                     text_signature: None,
                 }],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::ToolCallEnd {
             content_index: 1,
@@ -520,7 +522,7 @@ async fn test_stream_text_then_tool_call() {
                 "search".into(),
                 serde_json::json!({"query": "rust"}),
             ),
-            partial: AssistantMessage {
+            partial: std::sync::Arc::new(AssistantMessage {
                 content: vec![
                     ContentBlock::Text {
                         text: "Let me search for that. ".into(),
@@ -535,7 +537,7 @@ async fn test_stream_text_then_tool_call() {
                     },
                 ],
                 ..partial_msg("")
-            },
+            }),
         },
         AssistantMessageEvent::Done {
             reason: StopReason::ToolUse,

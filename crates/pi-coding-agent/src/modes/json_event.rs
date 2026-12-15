@@ -200,7 +200,7 @@ mod tests {
             message: sample_agent_message(),
             assistant_message_event: AssistantMessageEvent::ToolCallStart {
                 content_index: 0,
-                partial,
+                partial: std::sync::Arc::new(partial),
             },
         };
         let v = to_json_event(&e);
@@ -218,7 +218,7 @@ mod tests {
             assistant_message_event: AssistantMessageEvent::TextDelta {
                 content_index: 0,
                 delta: "hi".into(),
-                partial: sample_assistant_message(),
+                partial: std::sync::Arc::new(sample_assistant_message()),
             },
         };
         let v = to_json_event(&e);
@@ -250,7 +250,7 @@ mod tests {
             assistant_message_event: AssistantMessageEvent::TextDelta {
                 content_index: 0,
                 delta: "hi".into(),
-                partial: sample_assistant_message(),
+                partial: std::sync::Arc::new(sample_assistant_message()),
             },
         };
         let v = to_json_event(&e);

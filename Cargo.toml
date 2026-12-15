@@ -49,7 +49,7 @@ ratatui = "0.29"
 unicode-width = "0.2"
 similar = "2"
 nucleo-matcher = "0.3"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
 tokio = { version = "1" }

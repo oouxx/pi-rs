@@ -1783,7 +1783,7 @@ async fn stream_openai_inner(
     futures::pin_mut!(events);
 
     // Initialize output
-    let mut output = AssistantMessage {
+    let mut output = crate::types::SharedPartial::new(AssistantMessage {
         provider_thinking_level: None,
         content: vec![],
         api: model.api.clone(),
@@ -1800,10 +1800,10 @@ async fn stream_openai_inner(
         timestamp: chrono::Utc::now().timestamp_millis(),
 
         deferred: None,
-    };
+    });
 
     let _ = tx.send(AssistantMessageEvent::Start {
-        partial: output.clone(),
+        partial: output.arc(),
     });
 
     // Catch stream errors after the body so the partial content/usage is
@@ -1870,7 +1870,7 @@ async fn stream_openai_inner(
                     );
                     let _ = tx.send(AssistantMessageEvent::Error {
                         reason: StopReason::Error,
-                        error: output.clone(),
+                        error: output.snapshot(),
                     });
                     return Ok(());
                 }
@@ -1883,7 +1883,7 @@ async fn stream_openai_inner(
                 output.error_message = Some("Request was aborted".to_string());
                 let _ = tx.send(AssistantMessageEvent::Error {
                     reason: StopReason::Aborted,
-                    error: output.clone(),
+                    error: output.snapshot(),
                 });
                 return Ok(());
             }
@@ -1961,7 +1961,7 @@ async fn stream_openai_inner(
                     output.content.push(ContentBlock::text(""));
                     let _ = tx.send(AssistantMessageEvent::TextStart {
                         content_index: ci,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                     current_text = Some((ci, String::new()));
                 }
@@ -1976,7 +1976,7 @@ async fn stream_openai_inner(
                     let _ = tx.send(AssistantMessageEvent::TextDelta {
                         content_index: ci,
                         delta: content.to_string(),
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -2026,7 +2026,7 @@ async fn stream_openai_inner(
                         let _ = tx.send(AssistantMessageEvent::ThinkingDelta {
                             content_index: ti,
                             delta: reasoning.clone(),
-                            partial: output.clone(),
+                            partial: output.arc(),
                         });
                     }
                 } else {
@@ -2042,7 +2042,7 @@ async fn stream_openai_inner(
                     });
                     let _ = tx.send(AssistantMessageEvent::ThinkingStart {
                         content_index: ci,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                     if let Some(ContentBlock::Thinking {
                         thinking: ref mut t,
@@ -2054,7 +2054,7 @@ async fn stream_openai_inner(
                     let _ = tx.send(AssistantMessageEvent::ThinkingDelta {
                         content_index: ci,
                         delta: reasoning.clone(),
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -2081,7 +2081,7 @@ async fn stream_openai_inner(
                     });
                     let _ = tx.send(AssistantMessageEvent::ThinkingStart {
                         content_index: ci,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
                 append_openai_reasoning_detail(&mut streamed_reasoning_details, detail.clone());
@@ -2156,7 +2156,7 @@ async fn stream_openai_inner(
                             let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                                 content_index: block.content_index,
                                 delta: args.to_string(),
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                     } else if let Some(custom_input) = block.custom_input.as_mut() {
@@ -2188,7 +2188,7 @@ async fn stream_openai_inner(
                                 let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                                     content_index: block.content_index,
                                     delta: d,
-                                    partial: output.clone(),
+                                    partial: output.arc(),
                                 });
                             }
                         }
@@ -2227,7 +2227,7 @@ async fn stream_openai_inner(
                     });
                     let _ = tx.send(AssistantMessageEvent::ToolCallStart {
                         content_index: ci,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
 
                     let bi = tool_call_blocks.len();
@@ -2257,7 +2257,7 @@ async fn stream_openai_inner(
             apply_streamed_reasoning_details(&mut output, &streamed_reasoning_details);
             let _ = tx.send(AssistantMessageEvent::Error {
                 reason: StopReason::Aborted,
-                error: output.clone(),
+                error: output.snapshot(),
             });
             return Ok(());
         }
@@ -2268,7 +2268,7 @@ async fn stream_openai_inner(
         apply_streamed_reasoning_details(&mut output, &streamed_reasoning_details);
         let _ = tx.send(AssistantMessageEvent::Error {
             reason: StopReason::Error,
-            error: output.clone(),
+            error: output.snapshot(),
         });
         return Ok(());
     }
@@ -2278,7 +2278,7 @@ async fn stream_openai_inner(
         let _ = tx.send(AssistantMessageEvent::TextEnd {
             content_index: ci,
             content: text,
-            partial: output.clone(),
+            partial: output.arc(),
         });
     }
     // TS `finishBlock`: the thinking block closes with the replay signature
@@ -2294,7 +2294,7 @@ async fn stream_openai_inner(
             let _ = tx.send(AssistantMessageEvent::ThinkingEnd {
                 content_index: ti,
                 content: thinking,
-                partial: output.clone(),
+                partial: output.arc(),
             });
         }
     }
@@ -2311,7 +2311,7 @@ async fn stream_openai_inner(
             let _ = tx.send(AssistantMessageEvent::ToolCallEnd {
                 content_index: block.content_index,
                 tool_call,
-                partial: output.clone(),
+                partial: output.arc(),
             });
         }
     }
@@ -2327,12 +2327,12 @@ async fn stream_openai_inner(
         output.stop_reason = StopReason::Error;
         let _ = tx.send(AssistantMessageEvent::Error {
             reason: StopReason::Error,
-            error: output.clone(),
+            error: output.snapshot(),
         });
     } else {
         let _ = tx.send(AssistantMessageEvent::Done {
             reason: output.stop_reason.clone(),
-            message: output.clone(),
+            message: output.snapshot(),
         });
     }
 
@@ -2353,7 +2353,7 @@ async fn stream_openai_inner(
         output.error_message = Some(error.to_string());
         let _ = tx.send(AssistantMessageEvent::Error {
             reason: output.stop_reason.clone(),
-            error: output,
+            error: output.snapshot(),
         });
     }
     Ok(())

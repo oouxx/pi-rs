@@ -293,7 +293,7 @@ pub fn process_proxy_event(
     match proxy_event {
         ProxyAssistantMessageEvent::Start { content_index: _ } => {
             Some(AssistantMessageEvent::Start {
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::TextStart { content_index } => {
@@ -309,7 +309,7 @@ pub fn process_proxy_event(
             };
             Some(AssistantMessageEvent::TextStart {
                 content_index,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::TextDelta {
@@ -322,7 +322,7 @@ pub fn process_proxy_event(
             Some(AssistantMessageEvent::TextDelta {
                 content_index,
                 delta,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::TextEnd {
@@ -343,7 +343,7 @@ pub fn process_proxy_event(
             Some(AssistantMessageEvent::TextEnd {
                 content_index,
                 content,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::ThinkingStart { content_index } => {
@@ -361,7 +361,7 @@ pub fn process_proxy_event(
             };
             Some(AssistantMessageEvent::ThinkingStart {
                 content_index,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::ThinkingDelta {
@@ -376,7 +376,7 @@ pub fn process_proxy_event(
             Some(AssistantMessageEvent::ThinkingDelta {
                 content_index,
                 delta,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::ThinkingEnd {
@@ -397,7 +397,7 @@ pub fn process_proxy_event(
             Some(AssistantMessageEvent::ThinkingEnd {
                 content_index,
                 content,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::ToolCallStart {
@@ -423,7 +423,7 @@ pub fn process_proxy_event(
             };
             Some(AssistantMessageEvent::ToolCallStart {
                 content_index,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::ToolCallDelta {
@@ -446,7 +446,7 @@ pub fn process_proxy_event(
             Some(AssistantMessageEvent::ToolCallDelta {
                 content_index,
                 delta,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::ToolCallEnd { content_index } => {
@@ -469,7 +469,7 @@ pub fn process_proxy_event(
             Some(AssistantMessageEvent::ToolCallEnd {
                 content_index,
                 tool_call,
-                partial: partial.clone(),
+                partial: std::sync::Arc::new(partial.clone()),
             })
         }
         ProxyAssistantMessageEvent::Done { reason, usage } => {

@@ -1029,7 +1029,7 @@ fn get_slot(
 fn create_slot(
     output_index: usize,
     item: &Value,
-    output: &mut AssistantMessage,
+    output: &mut crate::types::SharedPartial,
     output_slots: &mut HashMap<usize, OutputSlot>,
     grammar_properties: &std::collections::HashMap<String, String>,
     tx: &tokio::sync::mpsc::UnboundedSender<AssistantMessageEvent>,
@@ -1046,7 +1046,7 @@ fn create_slot(
             output_slots.insert(output_index, OutputSlot::Thinking { content_index });
             let _ = tx.send(AssistantMessageEvent::ThinkingStart {
                 content_index,
-                partial: output.clone(),
+                partial: output.arc(),
             });
         }
         "message" => {
@@ -1055,7 +1055,7 @@ fn create_slot(
             output_slots.insert(output_index, OutputSlot::Text { content_index });
             let _ = tx.send(AssistantMessageEvent::TextStart {
                 content_index,
-                partial: output.clone(),
+                partial: output.arc(),
             });
         }
         "function_call" => {
@@ -1086,7 +1086,7 @@ fn create_slot(
             );
             let _ = tx.send(AssistantMessageEvent::ToolCallStart {
                 content_index,
-                partial: output.clone(),
+                partial: output.arc(),
             });
         }
         "custom_tool_call" => {
@@ -1126,7 +1126,7 @@ fn create_slot(
             );
             let _ = tx.send(AssistantMessageEvent::ToolCallStart {
                 content_index,
-                partial: output.clone(),
+                partial: output.arc(),
             });
         }
         _ => {}
@@ -1169,7 +1169,7 @@ fn map_stop_reason(
 
 fn finalize_response(
     response: &Value,
-    output: &mut AssistantMessage,
+    output: &mut crate::types::SharedPartial,
     model: &Model,
     reasoning_blocks: &mut HashMap<String, usize>,
     service_tier: Option<&str>,
@@ -1280,7 +1280,7 @@ fn finalize_response(
 #[cfg(test)]
 async fn process_responses_stream<S>(
     events: S,
-    output: &mut AssistantMessage,
+    output: &mut crate::types::SharedPartial,
     tx: &tokio::sync::mpsc::UnboundedSender<AssistantMessageEvent>,
     model: &Model,
     service_tier: Option<&str>,
@@ -1305,7 +1305,7 @@ where
 
 async fn process_responses_stream_with_idle<S>(
     events: S,
-    output: &mut AssistantMessage,
+    output: &mut crate::types::SharedPartial,
     tx: &tokio::sync::mpsc::UnboundedSender<AssistantMessageEvent>,
     model: &Model,
     service_tier: Option<&str>,
@@ -1353,7 +1353,7 @@ where
                     );
                     let _ = tx.send(AssistantMessageEvent::Error {
                         reason: StopReason::Error,
-                        error: output.clone(),
+                        error: output.snapshot(),
                     });
                     return Ok(());
                 }
@@ -1363,7 +1363,7 @@ where
                 output.error_message = Some("Request was aborted".to_string());
                 let _ = tx.send(AssistantMessageEvent::Error {
                     reason: StopReason::Aborted,
-                    error: output.clone(),
+                    error: output.snapshot(),
                 });
                 return Ok(());
             }
@@ -1411,7 +1411,7 @@ where
                     let _ = tx.send(AssistantMessageEvent::ThinkingDelta {
                         content_index,
                         delta: delta.to_string(),
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -1429,7 +1429,7 @@ where
                     let _ = tx.send(AssistantMessageEvent::ThinkingDelta {
                         content_index,
                         delta: "\n\n".to_string(),
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -1446,7 +1446,7 @@ where
                     let _ = tx.send(AssistantMessageEvent::TextDelta {
                         content_index,
                         delta: delta.to_string(),
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -1480,7 +1480,7 @@ where
                     let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                         content_index,
                         delta: delta.to_string(),
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -1515,7 +1515,7 @@ where
                             let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                                 content_index,
                                 delta: delta.to_string(),
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                         }
                     }
@@ -1553,7 +1553,7 @@ where
                     let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                         content_index,
                         delta: d,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -1587,7 +1587,7 @@ where
                     let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                         content_index,
                         delta: d,
-                        partial: output.clone(),
+                        partial: output.arc(),
                     });
                 }
             }
@@ -1649,7 +1649,7 @@ where
                             let _ = tx.send(AssistantMessageEvent::ThinkingEnd {
                                 content_index,
                                 content,
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                             output_slots.remove(&output_index);
                         }
@@ -1690,7 +1690,7 @@ where
                             let _ = tx.send(AssistantMessageEvent::TextEnd {
                                 content_index,
                                 content: text,
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                             output_slots.remove(&output_index);
                         }
@@ -1737,7 +1737,7 @@ where
                             let _ = tx.send(AssistantMessageEvent::ToolCallEnd {
                                 content_index,
                                 tool_call,
-                                partial: output.clone(),
+                                partial: output.arc(),
                             });
                             output_slots.remove(&output_index);
                         }
@@ -1775,7 +1775,7 @@ where
                                     let _ = tx.send(AssistantMessageEvent::ToolCallDelta {
                                         content_index,
                                         delta,
-                                        partial: output.clone(),
+                                        partial: output.arc(),
                                     });
                                 }
                             }
@@ -1809,7 +1809,7 @@ where
                                 let _ = tx.send(AssistantMessageEvent::ToolCallEnd {
                                     content_index,
                                     tool_call,
-                                    partial: output.clone(),
+                                    partial: output.arc(),
                                 });
                                 output_slots.remove(&output_index);
                             }
@@ -1876,7 +1876,7 @@ where
             output.error_message = Some("Request was aborted".to_string());
             let _ = tx.send(AssistantMessageEvent::Error {
                 reason: StopReason::Aborted,
-                error: output.clone(),
+                error: output.snapshot(),
             });
             return Ok(());
         }
@@ -2258,7 +2258,7 @@ async fn stream_openai_responses_inner(
         Err(e) => Err(e),
     });
 
-    let mut output = AssistantMessage {
+    let mut output = crate::types::SharedPartial::new(AssistantMessage {
         provider_thinking_level: None,
         content: vec![],
         api: model.api.clone(),
@@ -2275,10 +2275,10 @@ async fn stream_openai_responses_inner(
         timestamp: chrono::Utc::now().timestamp_millis(),
 
         deferred: None,
-    };
+    });
 
     let _ = tx.send(AssistantMessageEvent::Start {
-        partial: output.clone(),
+        partial: output.arc(),
     });
 
     // Catch stream errors after the body so the partial content/usage is
@@ -2309,12 +2309,12 @@ async fn stream_openai_responses_inner(
             output.stop_reason = StopReason::Error;
             let _ = tx.send(AssistantMessageEvent::Error {
                 reason: StopReason::Error,
-                error: output.clone(),
+                error: output.snapshot(),
             });
         } else {
             let _ = tx.send(AssistantMessageEvent::Done {
                 reason: output.stop_reason.clone(),
-                message: output.clone(),
+                message: output.snapshot(),
             });
         }
 
@@ -2335,7 +2335,7 @@ async fn stream_openai_responses_inner(
         output.error_message = Some(error.to_string());
         let _ = tx.send(AssistantMessageEvent::Error {
             reason: output.stop_reason.clone(),
-            error: output,
+            error: output.snapshot(),
         });
     }
     Ok(())
@@ -2577,7 +2577,7 @@ mod tests {
             api: "openai-responses".into(),
             ..make_model()
         };
-        let mut output = AssistantMessage {
+        let mut output = crate::types::SharedPartial::new(AssistantMessage {
             provider_thinking_level: None,
             content: vec![],
             api: "openai-responses".into(),
@@ -2593,7 +2593,7 @@ mod tests {
             end_turn: None,
             timestamp: 0,
             deferred: None,
-        };
+        });
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let events = vec![
             json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1"}}),
@@ -2783,7 +2783,7 @@ mod tests {
     #[tokio::test]
     async fn test_process_stream_text() {
         let model = make_model();
-        let mut output = AssistantMessage {
+        let mut output = crate::types::SharedPartial::new(AssistantMessage {
             provider_thinking_level: None,
             content: vec![],
             api: "openai-responses".into(),
@@ -2799,7 +2799,7 @@ mod tests {
             end_turn: None,
             timestamp: 0,
             deferred: None,
-        };
+        });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let events = vec![
             json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1"}}),
@@ -2851,7 +2851,7 @@ mod tests {
         // append-only (via GrammarToolInputJsonBuffer) and applied to the
         // block's arguments under the grammar property.
         let model = make_model();
-        let mut output = AssistantMessage {
+        let mut output = crate::types::SharedPartial::new(AssistantMessage {
             provider_thinking_level: None,
             content: vec![],
             api: "openai-responses".into(),
@@ -2867,7 +2867,7 @@ mod tests {
             end_turn: None,
             timestamp: 0,
             deferred: None,
-        };
+        });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut grammar = std::collections::HashMap::new();
         grammar.insert("sample_tool".to_string(), "payload".to_string());
@@ -2994,7 +2994,7 @@ mod tests {
     #[test]
     fn test_finalize_response_raw_stop_reason() {
         let model = make_model();
-        let mut output = AssistantMessage {
+        let mut output = crate::types::SharedPartial::new(AssistantMessage {
             provider_thinking_level: None,
             content: vec![],
             api: "openai-responses".into(),
@@ -3010,7 +3010,7 @@ mod tests {
             end_turn: None,
             timestamp: 0,
             deferred: None,
-        };
+        });
         let mut reasoning_blocks = HashMap::new();
         let response = json!({
             "id": "resp_1",
@@ -3080,7 +3080,7 @@ mod tests {
     #[tokio::test]
     async fn test_process_stream_tool_call() {
         let model = make_model();
-        let mut output = AssistantMessage {
+        let mut output = crate::types::SharedPartial::new(AssistantMessage {
             provider_thinking_level: None,
             content: vec![],
             api: "openai-responses".into(),
@@ -3096,7 +3096,7 @@ mod tests {
             end_turn: None,
             timestamp: 0,
             deferred: None,
-        };
+        });
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let events = vec![
             json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "call_id": "call_1", "id": "fc_1", "name": "read", "arguments": ""}}),

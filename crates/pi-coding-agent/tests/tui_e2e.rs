@@ -155,14 +155,14 @@ fn mock_stream_fn(long: bool) -> StreamFn {
                                 let ev = if !started {
                                     started = true;
                                     AssistantMessageEvent::Start {
-                                        partial: partial_msg(""),
+                                        partial: std::sync::Arc::new(partial_msg("")),
                                     }
                                 } else {
                                     text.push_str("chunk ");
                                     AssistantMessageEvent::TextDelta {
                                         content_index: 0,
                                         delta: "chunk ".to_string(),
-                                        partial: partial_msg(&text),
+                                        partial: std::sync::Arc::new(partial_msg(&text)),
                                     }
                                 };
                                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -173,7 +173,7 @@ fn mock_stream_fn(long: bool) -> StreamFn {
                 } else {
                     let mut text = String::new();
                     let mut events = vec![AssistantMessageEvent::Start {
-                        partial: partial_msg(""),
+                        partial: std::sync::Arc::new(partial_msg("")),
                     }];
                     for word in MOCK_REPLY.split(' ') {
                         text.push_str(word);
@@ -181,13 +181,13 @@ fn mock_stream_fn(long: bool) -> StreamFn {
                         events.push(AssistantMessageEvent::TextDelta {
                             content_index: 0,
                             delta: format!("{word} "),
-                            partial: partial_msg(text.trim_end()),
+                            partial: std::sync::Arc::new(partial_msg(text.trim_end())),
                         });
                     }
                     events.push(AssistantMessageEvent::TextEnd {
                         content_index: 0,
                         content: MOCK_REPLY.to_string(),
-                        partial: partial_msg(MOCK_REPLY),
+                        partial: std::sync::Arc::new(partial_msg(MOCK_REPLY)),
                     });
                     let mut final_msg = partial_msg(MOCK_REPLY);
                     final_msg.stop_reason = StopReason::Stop;
@@ -213,7 +213,7 @@ fn mock_big_stream_fn() -> StreamFn {
             Box::pin(async move {
                 let mut text = String::new();
                 let mut events = vec![AssistantMessageEvent::Start {
-                    partial: partial_msg(""),
+                    partial: std::sync::Arc::new(partial_msg("")),
                 }];
                 for i in 0..80 {
                     let delta = format!("第{i}段数据：这是混排的中文与英文 padding padding padding padding 让行在终端宽度下换行。\n");
@@ -221,13 +221,13 @@ fn mock_big_stream_fn() -> StreamFn {
                     events.push(AssistantMessageEvent::TextDelta {
                         content_index: 0,
                         delta,
-                        partial: partial_msg(&text),
+                        partial: std::sync::Arc::new(partial_msg(&text)),
                     });
                 }
                 events.push(AssistantMessageEvent::TextEnd {
                     content_index: 0,
                     content: text.clone(),
-                    partial: partial_msg(&text),
+                    partial: std::sync::Arc::new(partial_msg(&text)),
                 });
                 let mut final_msg = partial_msg(&text);
                 final_msg.stop_reason = StopReason::Stop;
@@ -272,7 +272,7 @@ fn queue_mock_stream_fn() -> StreamFn {
                                 } else if !started {
                                     started = true;
                                     AssistantMessageEvent::Start {
-                                        partial: partial_msg(""),
+                                        partial: std::sync::Arc::new(partial_msg("")),
                                     }
                                 } else {
                                     i += 1;
@@ -280,7 +280,7 @@ fn queue_mock_stream_fn() -> StreamFn {
                                     AssistantMessageEvent::TextDelta {
                                         content_index: 0,
                                         delta: "slow ".to_string(),
-                                        partial: partial_msg(&text),
+                                        partial: std::sync::Arc::new(partial_msg(&text)),
                                     }
                                 };
                                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -295,12 +295,12 @@ fn queue_mock_stream_fn() -> StreamFn {
                     final_msg.stop_reason = StopReason::Stop;
                     let events = vec![
                         AssistantMessageEvent::Start {
-                            partial: partial_msg(""),
+                            partial: std::sync::Arc::new(partial_msg("")),
                         },
                         AssistantMessageEvent::TextEnd {
                             content_index: 0,
                             content: reply.clone(),
-                            partial: partial_msg(&reply),
+                            partial: std::sync::Arc::new(partial_msg(&reply)),
                         },
                         AssistantMessageEvent::Done {
                             reason: StopReason::Stop,
@@ -332,12 +332,12 @@ fn retry_mock_stream_fn() -> StreamFn {
                 final_msg.stop_reason = StopReason::Stop;
                 let events = vec![
                     AssistantMessageEvent::Start {
-                        partial: partial_msg(""),
+                        partial: std::sync::Arc::new(partial_msg("")),
                     },
                     AssistantMessageEvent::TextEnd {
                         content_index: 0,
                         content: reply.clone(),
-                        partial: partial_msg(&reply),
+                        partial: std::sync::Arc::new(partial_msg(&reply)),
                     },
                     AssistantMessageEvent::Done {
                         reason: StopReason::Stop,
@@ -384,14 +384,14 @@ fn retry_abort_mock_stream_fn() -> StreamFn {
                             }
                             let event = match step {
                                 0 => AssistantMessageEvent::Start {
-                                    partial: partial_msg(""),
+                                    partial: std::sync::Arc::new(partial_msg("")),
                                 },
                                 1 => {
                                     text.push_str("retry-stream");
                                     AssistantMessageEvent::TextDelta {
                                         content_index: 0,
                                         delta: "retry-stream".into(),
-                                        partial: partial_msg(&text),
+                                        partial: std::sync::Arc::new(partial_msg(&text)),
                                     }
                                 }
                                 _ => {
@@ -400,7 +400,7 @@ fn retry_abort_mock_stream_fn() -> StreamFn {
                                         AssistantMessageEvent::ThinkingDelta {
                                             content_index: 0,
                                             delta: String::new(),
-                                            partial: partial_msg(&text),
+                                            partial: std::sync::Arc::new(partial_msg(&text)),
                                         },
                                         (2, text, signal),
                                     ));
@@ -836,7 +836,7 @@ fn slow_tool_stream_fn() -> StreamFn {
             message.stop_reason = reason.clone();
             let events = vec![
                 AssistantMessageEvent::Start {
-                    partial: partial_msg(""),
+                    partial: std::sync::Arc::new(partial_msg("")),
                 },
                 AssistantMessageEvent::Done { reason, message },
             ];
@@ -879,7 +879,7 @@ fn custom_tool_stream_fn() -> StreamFn {
             message.stop_reason = reason.clone();
             let events = vec![
                 AssistantMessageEvent::Start {
-                    partial: partial_msg(""),
+                    partial: std::sync::Arc::new(partial_msg("")),
                 },
                 AssistantMessageEvent::Done { reason, message },
             ];

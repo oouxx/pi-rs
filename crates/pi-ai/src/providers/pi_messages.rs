@@ -153,14 +153,14 @@ impl std::error::Error for PiMessagesResponseError {}
 /// Convert pi-messages events into pi-ai `AssistantMessageEvent`s, maintaining
 /// the assembled `AssistantMessage` (partial) and per-tool JSON scratch buffers.
 struct PiMessagesConverter {
-    partial: AssistantMessage,
+    partial: crate::types::SharedPartial,
     tool_json: HashMap<usize, String>,
 }
 
 impl PiMessagesConverter {
     fn new(model: &Model) -> Self {
         Self {
-            partial: AssistantMessage {
+            partial: crate::types::SharedPartial::new(AssistantMessage {
                 provider_thinking_level: None,
                 content: vec![],
                 api: model.api.clone(),
@@ -177,7 +177,7 @@ impl PiMessagesConverter {
                 timestamp: chrono::Utc::now().timestamp_millis(),
 
                 deferred: None,
-            },
+            }),
             tool_json: HashMap::new(),
         }
     }
@@ -215,13 +215,13 @@ impl PiMessagesConverter {
     fn convert(&mut self, event: PiMessagesEvent) -> AssistantMessageEvent {
         match event {
             PiMessagesEvent::Start => AssistantMessageEvent::Start {
-                partial: self.partial.clone(),
+                partial: self.partial.arc(),
             },
             PiMessagesEvent::TextStart { content_index } => {
                 self.set_content_slot(content_index, ContentBlock::text(""));
                 AssistantMessageEvent::TextStart {
                     content_index,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::TextDelta {
@@ -236,7 +236,7 @@ impl PiMessagesConverter {
                 AssistantMessageEvent::TextDelta {
                     content_index,
                     delta,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::TextEnd {
@@ -256,7 +256,7 @@ impl PiMessagesConverter {
                 AssistantMessageEvent::TextEnd {
                     content_index,
                     content,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::ThinkingStart { content_index } => {
@@ -270,7 +270,7 @@ impl PiMessagesConverter {
                 );
                 AssistantMessageEvent::ThinkingStart {
                     content_index,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::ThinkingDelta {
@@ -285,7 +285,7 @@ impl PiMessagesConverter {
                 AssistantMessageEvent::ThinkingDelta {
                     content_index,
                     delta,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::ThinkingEnd {
@@ -308,7 +308,7 @@ impl PiMessagesConverter {
                 AssistantMessageEvent::ThinkingEnd {
                     content_index,
                     content,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::ToolcallStart {
@@ -329,7 +329,7 @@ impl PiMessagesConverter {
                 self.tool_json.insert(content_index, String::new());
                 AssistantMessageEvent::ToolCallStart {
                     content_index,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::ToolcallDelta {
@@ -353,7 +353,7 @@ impl PiMessagesConverter {
                 AssistantMessageEvent::ToolCallDelta {
                     content_index,
                     delta,
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::ToolcallEnd {
@@ -385,7 +385,7 @@ impl PiMessagesConverter {
                         thought_signature: None,
                         namespace: None,
                     },
-                    partial: self.partial.clone(),
+                    partial: self.partial.arc(),
                 }
             }
             PiMessagesEvent::Done {
@@ -404,7 +404,7 @@ impl PiMessagesConverter {
                 self.append_rewrite_diagnostic(rewrite.as_ref());
                 AssistantMessageEvent::Done {
                     reason: self.partial.stop_reason.clone(),
-                    message: self.partial.clone(),
+                    message: self.partial.snapshot(),
                 }
             }
             PiMessagesEvent::Error {
@@ -426,7 +426,7 @@ impl PiMessagesConverter {
                 self.append_rewrite_diagnostic(rewrite.as_ref());
                 AssistantMessageEvent::Error {
                     reason: stop_reason,
-                    error: self.partial.clone(),
+                    error: self.partial.snapshot(),
                 }
             }
         }
@@ -511,7 +511,7 @@ async fn read_pi_messages_events_stream(
                     converter.partial.error_message = Some(msg.clone());
                     let _ = tx.send(AssistantMessageEvent::Error {
                         reason: StopReason::Error,
-                        error: converter.partial.clone(),
+                        error: converter.partial.snapshot(),
                     });
                     return Err(msg);
                 }
@@ -521,7 +521,7 @@ async fn read_pi_messages_events_stream(
                 converter.partial.error_message = Some("Request was aborted".to_string());
                 let _ = tx.send(AssistantMessageEvent::Error {
                     reason: StopReason::Aborted,
-                    error: converter.partial.clone(),
+                    error: converter.partial.snapshot(),
                 });
                 return Err("Request was aborted".into());
             }
@@ -576,7 +576,7 @@ async fn read_pi_messages_events_stream(
             converter.partial.error_message = Some("Request was aborted".to_string());
             let _ = tx.send(AssistantMessageEvent::Error {
                 reason: StopReason::Aborted,
-                error: converter.partial.clone(),
+                error: converter.partial.snapshot(),
             });
             return Err("Request was aborted".into());
         }

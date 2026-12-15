@@ -1988,7 +1988,9 @@ mod tests {
 
                         deferred: None,
                     };
-                    let _ = tx.send(AssistantMessageEvent::Start { partial: start_msg });
+                    let _ = tx.send(AssistantMessageEvent::Start {
+                        partial: std::sync::Arc::new(start_msg),
+                    });
                     // Watch the abort signal in a spawned task
                     if let Some(mut sig) = opts.signal.clone() {
                         tokio::spawn(async move {
@@ -2327,7 +2329,7 @@ mod tests {
                             pi_ai::types::AssistantMessageEvent::TextEnd {
                                 content_index: 0,
                                 content: "aborted".into(),
-                                partial: out,
+                                partial: std::sync::Arc::new(out),
                             },
                         ))
                             as crate::pi_ai_types::StreamResponse)
@@ -2469,7 +2471,9 @@ mod tests {
 
                         deferred: None,
                     };
-                    let _ = tx.send(AssistantMessageEvent::Start { partial: start_msg });
+                    let _ = tx.send(AssistantMessageEvent::Start {
+                        partial: std::sync::Arc::new(start_msg),
+                    });
                     // Watch the abort signal in a spawned task
                     if let Some(mut sig) = opts.signal.clone() {
                         tokio::spawn(async move {

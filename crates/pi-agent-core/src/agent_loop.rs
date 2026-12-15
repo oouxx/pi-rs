@@ -793,7 +793,7 @@ async fn stream_assistant_response(
     )
     .await?;
 
-    let mut partial_message: Option<AssistantMessage> = None;
+    let mut partial_message: Option<Arc<AssistantMessage>> = None;
     let mut added_partial = false;
 
     let mut stream = Box::pin(stream);
@@ -876,24 +876,26 @@ async fn stream_assistant_response(
         }
     }
 
-    let final_msg = partial_message.unwrap_or_else(|| AssistantMessage {
-        provider_thinking_level: None,
-        content: vec![],
-        api: model.api.clone(),
-        provider: model.provider.clone(),
-        model: model.id.clone(),
-        response_model: None,
-        response_id: None,
-        diagnostics: None,
-        usage: Usage::default(),
-        stop_reason: StopReason::Error,
-        error_message: Some("Stream ended without done/error event".to_string()),
-        raw_stop_reason: None,
-        end_turn: None,
-        timestamp: chrono::Utc::now().timestamp_millis(),
+    let final_msg = partial_message
+        .map(|partial| (*partial).clone())
+        .unwrap_or_else(|| AssistantMessage {
+            provider_thinking_level: None,
+            content: vec![],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Error,
+            error_message: Some("Stream ended without done/error event".to_string()),
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: chrono::Utc::now().timestamp_millis(),
 
-        deferred: None,
-    });
+            deferred: None,
+        });
 
     let final_agent = agent_message_from_assistant(&final_msg);
     context.messages.push(final_agent.clone());
@@ -1804,12 +1806,12 @@ mod tests {
 
         let events = vec![
             crate::pi_ai_types::AssistantMessageEvent::Start {
-                partial: empty_partial,
+                partial: std::sync::Arc::new(empty_partial),
             },
             crate::pi_ai_types::AssistantMessageEvent::TextDelta {
                 content_index: 0,
                 delta: "partial output".into(),
-                partial: text_partial,
+                partial: std::sync::Arc::new(text_partial),
             },
             crate::pi_ai_types::AssistantMessageEvent::Error {
                 reason: StopReason::Error,

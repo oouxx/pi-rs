@@ -761,7 +761,7 @@ mod tests {
             assistant_message_event: AssistantMessageEvent::TextDelta {
                 content_index: 0,
                 delta: "hi".into(),
-                partial: am,
+                partial: std::sync::Arc::new(am),
             },
         };
         let v = serde_json::to_value(&e2).unwrap();
@@ -821,7 +821,7 @@ mod tests {
             assistant_message_event: AssistantMessageEvent::TextDelta {
                 content_index: 0,
                 delta: "hi".into(),
-                partial: am,
+                partial: std::sync::Arc::new(am),
             },
         };
         let v = to_json_event(&e);

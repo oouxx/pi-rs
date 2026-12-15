@@ -296,63 +296,105 @@ pub struct AssistantMessage {
 // Stream events
 // ============================================================================
 
+/// Copy-on-write holder for a streaming partial assistant message.
+///
+/// Providers mutate this each delta and emit `Arc` clones to events. When no
+/// earlier event still holds the snapshot, `DerefMut` mutates in place; when
+/// one does, `Arc::make_mut` clones so the earlier event keeps its snapshot.
+pub(crate) struct SharedPartial(std::sync::Arc<AssistantMessage>);
+
+impl SharedPartial {
+    pub(crate) fn new(message: AssistantMessage) -> Self {
+        Self(std::sync::Arc::new(message))
+    }
+
+    pub(crate) fn arc(&self) -> std::sync::Arc<AssistantMessage> {
+        std::sync::Arc::clone(&self.0)
+    }
+
+    pub(crate) fn snapshot(&self) -> AssistantMessage {
+        (*self.0).clone()
+    }
+}
+
+impl std::ops::Deref for SharedPartial {
+    type Target = AssistantMessage;
+    fn deref(&self) -> &AssistantMessage {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedPartial {
+    fn deref_mut(&mut self) -> &mut AssistantMessage {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Clone for SharedPartial {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum AssistantMessageEvent {
     #[serde(rename = "start")]
-    Start { partial: AssistantMessage },
+    Start {
+        partial: std::sync::Arc<AssistantMessage>,
+    },
     #[serde(rename = "text_start")]
     TextStart {
         #[serde(rename = "contentIndex")]
         content_index: usize,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "text_delta")]
     TextDelta {
         #[serde(rename = "contentIndex")]
         content_index: usize,
         delta: String,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "text_end")]
     TextEnd {
         #[serde(rename = "contentIndex")]
         content_index: usize,
         content: String,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "thinking_start")]
     ThinkingStart {
         #[serde(rename = "contentIndex")]
         content_index: usize,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "thinking_delta")]
     ThinkingDelta {
         #[serde(rename = "contentIndex")]
         content_index: usize,
         delta: String,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "thinking_end")]
     ThinkingEnd {
         #[serde(rename = "contentIndex")]
         content_index: usize,
         content: String,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "toolcall_start")]
     ToolCallStart {
         #[serde(rename = "contentIndex")]
         content_index: usize,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "toolcall_delta")]
     ToolCallDelta {
         #[serde(rename = "contentIndex")]
         content_index: usize,
         delta: String,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "toolcall_end")]
     ToolCallEnd {
@@ -360,7 +402,7 @@ pub enum AssistantMessageEvent {
         content_index: usize,
         #[serde(rename = "toolCall")]
         tool_call: ToolCall,
-        partial: AssistantMessage,
+        partial: std::sync::Arc<AssistantMessage>,
     },
     #[serde(rename = "done")]
     Done {
@@ -1819,7 +1861,9 @@ mod tests {
 
             deferred: None,
         };
-        let event = AssistantMessageEvent::Start { partial: msg };
+        let event = AssistantMessageEvent::Start {
+            partial: std::sync::Arc::new(msg),
+        };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("\"type\":\"start\""));
         let parsed: AssistantMessageEvent = serde_json::from_str(&json).unwrap();

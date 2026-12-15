@@ -979,7 +979,7 @@ mod tests {
             assistant_message_event: AssistantMessageEvent::TextDelta {
                 content_index: 0,
                 delta: "hello".into(),
-                partial: sample_assistant_message(),
+                partial: std::sync::Arc::new(sample_assistant_message()),
             },
         };
         let mut t = EventTranslator::new("/tmp");
@@ -1007,7 +1007,7 @@ mod tests {
             assistant_message_event: AssistantMessageEvent::ThinkingDelta {
                 content_index: 0,
                 delta: "hmm".into(),
-                partial: sample_assistant_message(),
+                partial: std::sync::Arc::new(sample_assistant_message()),
             },
         };
         let mut t = EventTranslator::new("/tmp");
@@ -1461,7 +1461,7 @@ mod tests {
             .unwrap(),
             assistant_message_event: AssistantMessageEvent::ToolCallStart {
                 content_index: 0,
-                partial,
+                partial: std::sync::Arc::new(partial),
             },
         };
         let mut t = EventTranslator::new("/proj");
@@ -1739,7 +1739,7 @@ mod tests {
             .unwrap(),
             assistant_message_event: AssistantMessageEvent::ToolCallStart {
                 content_index: 0,
-                partial,
+                partial: std::sync::Arc::new(partial),
             },
         };
         let notif = t.translate(&sid(), &start).expect("should translate");
@@ -1785,7 +1785,7 @@ mod tests {
             assistant_message_event: AssistantMessageEvent::ToolCallDelta {
                 content_index: 0,
                 delta: "{\"command\":\"ls -la\"}".into(),
-                partial,
+                partial: std::sync::Arc::new(partial),
             },
         };
         let notif = t.translate(&sid(), &delta).expect("should translate");
@@ -1870,7 +1870,7 @@ mod tests {
             .unwrap(),
             assistant_message_event: AssistantMessageEvent::ToolCallStart {
                 content_index: 0,
-                partial,
+                partial: std::sync::Arc::new(partial),
             },
         };
         assert!(matches!(

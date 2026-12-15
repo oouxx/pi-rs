@@ -2562,15 +2562,15 @@ pub fn view(model: &mut Model, frame: &mut Frame) {
     }
     // Login dialogs replace the editor (match the original `editorContainer`).
     let secret = matches!(&model.mode, AppMode::Secret { .. });
-    let panel = match &model.mode {
-        AppMode::Panel { panel } => Some(panel.clone()),
+    let panel_height_opt = match &model.mode {
+        AppMode::Panel { panel } => Some(panel_height(panel)),
         _ => None,
     };
     let (pending_h, status_h, editor_h, footer_h) = dock_heights(model, area);
     let editor_h = if secret {
         7u16.min(area.height.max(1))
-    } else if let Some(panel) = &panel {
-        panel_height(panel).min(area.height.max(1))
+    } else if let Some(panel_h) = panel_height_opt {
+        panel_h.min(area.height.max(1))
     } else {
         editor_h
     };
@@ -2595,8 +2595,10 @@ pub fn view(model: &mut Model, frame: &mut Frame) {
     render_status(model, frame, chunks[3], &t);
     if secret {
         render_secret_input(model, frame, chunks[4], &t);
-    } else if let Some(panel) = &panel {
-        render_panel(panel, model, frame, chunks[4], &t);
+    } else if panel_height_opt.is_some() {
+        if let AppMode::Panel { panel } = &model.mode {
+            render_panel(panel, &mut model.cursor_pos, frame, chunks[4], &t);
+        }
     } else {
         render_input(model, frame, chunks[4], &t);
     }
@@ -2669,9 +2671,14 @@ fn apply_selection_highlight(model: &Model, buf: &mut Buffer, area: Rect) {
 /// Snapshot the rendered screen as plain text lines — the source for
 /// `SelSpace::Screen` selections (TS `previousScreen`).
 fn capture_screen_lines(model: &mut Model, buf: &Buffer, area: Rect) {
-    model.screen_lines = (0..area.height)
-        .map(|row| buffer_row_text(buf, area.x, area.y + row, area.width))
-        .collect();
+    let height = area.height as usize;
+    if model.screen_lines.len() != height {
+        model.screen_lines.resize_with(height, String::new);
+    }
+    for (row, line) in model.screen_lines.iter_mut().enumerate() {
+        line.clear();
+        write_buffer_row_text(buf, area.x, area.y + row as u16, area.width, line);
+    }
 }
 
 /// Dock heights (status / editor / footer), TS-style: the status area is
@@ -3542,9 +3549,8 @@ fn transcript_content_lines(model: &mut Model) -> Vec<String> {
 /// and the second is a continuation cell that ratatui fills with a space.
 /// Emitting it would insert a visible gap after every wide glyph and shift
 /// every following column, so the continuation cell is skipped.
-fn buffer_row_text(buf: &Buffer, x: u16, y: u16, width: u16) -> String {
+fn write_buffer_row_text(buf: &Buffer, x: u16, y: u16, width: u16, out: &mut String) {
     let area = buf.area();
-    let mut out = String::new();
     let mut skip_continuation = false;
     for col in 0..width {
         let cx = x + col;
@@ -3565,7 +3571,14 @@ fn buffer_row_text(buf: &Buffer, x: u16, y: u16, width: u16) -> String {
         out.push_str(symbol);
         skip_continuation = unicode_width::UnicodeWidthStr::width(symbol) >= 2;
     }
-    out.trim_end().to_string()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+}
+
+fn buffer_row_text(buf: &Buffer, x: u16, y: u16, width: u16) -> String {
+    let mut out = String::new();
+    write_buffer_row_text(buf, x, y, width, &mut out);
+    out
 }
 
 /// Render one row into the body if it lies inside the body area.
@@ -5780,7 +5793,13 @@ fn panel_height(panel: &PanelState) -> u16 {
     (height as u16).max(7)
 }
 
-fn render_panel(panel: &PanelState, model: &mut Model, frame: &mut Frame, rect: Rect, t: &Theme) {
+fn render_panel(
+    panel: &PanelState,
+    cursor_pos: &mut Option<(u16, u16)>,
+    frame: &mut Frame,
+    rect: Rect,
+    t: &Theme,
+) {
     frame.render_widget(Clear, rect);
     // TS `DynamicBorder`: only a top and bottom accent rule, no side borders.
     frame.render_widget(
@@ -5877,7 +5896,7 @@ fn render_panel(panel: &PanelState, model: &mut Model, frame: &mut Frame, rect: 
             input.label.chars().count() as u16 + 3 + input.value.chars().count() as u16,
         );
         let y = inner.y.saturating_add(line_index as u16);
-        model.cursor_pos = Some((x, y));
+        *cursor_pos = Some((x, y));
         frame.set_cursor_position((x, y));
     }
 }

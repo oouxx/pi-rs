@@ -480,7 +480,7 @@ pub fn resolve_cli_model(
         }
     };
 
-    let available_models = model_registry.get_models();
+    let available_models = model_registry.models_snapshot();
     if available_models.is_empty() {
         return ResolveCliModelResult {
             model: None,
@@ -654,9 +654,10 @@ pub fn find_initial_model(
     // fall back to the first available model whose provider has auth.
     // `hasConfiguredAuth` is the authority (match TS `ModelRuntime.hasConfiguredAuth`).
     let mut available_models: Vec<Model> = model_registry
-        .get_models()
-        .into_iter()
+        .models_snapshot()
+        .iter()
         .filter(|m| model_registry.has_configured_auth(m))
+        .cloned()
         .collect();
     // Sort for determinism: the registry's model order is HashMap-derived
     // (random per process), while TS iterates providers in registration

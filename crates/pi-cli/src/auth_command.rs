@@ -293,7 +293,7 @@ fn resolve_provider(
         "Auth commands require --provider <provider> or --model <model>".to_string()
     })?;
     let found = registry
-        .get_models()
+        .models_snapshot()
         .iter()
         .find(|m2| m2.id == m)
         .map(|m2| m2.provider.clone())

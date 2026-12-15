@@ -457,7 +457,8 @@ pub struct AfterToolCallContext {
 pub struct AgentTurnContext {
     pub message: AgentMessage,
     pub tool_results: Vec<AgentMessage>,
-    pub context: AgentContext,
+    /// Shared context snapshot (cheap to pass to turn hooks).
+    pub context: std::sync::Arc<AgentContext>,
     pub new_messages: Vec<AgentMessage>,
 }
 
@@ -505,6 +506,11 @@ pub struct AgentLoopTurnUpdate {
     pub model: Option<Model>,
     /// Thinking level for the next provider request.
     pub thinking_level: Option<ThinkingLevel>,
+    /// Refresh only the system prompt without replacing the context (Rust
+    /// extension; avoids cloning the whole transcript for prompt refresh).
+    pub system_prompt: Option<String>,
+    /// Refresh only the tool list without replacing the context.
+    pub tools: Option<Vec<std::sync::Arc<DynTool>>>,
 }
 
 pub type StreamFn = Arc<

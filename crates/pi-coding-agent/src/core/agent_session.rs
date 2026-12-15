@@ -2154,25 +2154,22 @@ impl AgentSession {
             // late via bash_agent_ref (set after Agent::new).
             prepare_next_turn_with_context: {
                 let agent_ref = bash_agent_ref.clone();
-                Some(Arc::new(move |turn, _signal| {
+                Some(Arc::new(move |_turn, _signal| {
                     let agent_ref = agent_ref.clone();
                     Box::pin(async move {
                         let agent = agent_ref
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone()?;
-                        let messages = turn.context.messages;
                         Some(
                             agent
-                                .with_state(move |s| pi_agent_core::types::AgentLoopTurnUpdate {
-                                    context: Some(pi_agent_core::types::AgentContext {
-                                        system_prompt: s.system_prompt.clone(),
-                                        messages,
-                                        tools: Some(s.tools.clone()),
-                                    }),
+                                .with_state(|s| pi_agent_core::types::AgentLoopTurnUpdate {
+                                    context: None,
                                     messages: None,
                                     model: Some(s.model.clone()),
                                     thinking_level: Some(s.thinking_level.clone()),
+                                    system_prompt: Some(s.system_prompt.clone()),
+                                    tools: Some(s.tools.clone()),
                                 })
                                 .await,
                         )
@@ -5903,7 +5900,7 @@ References are relative to {}.
         &self,
         direction: &str,
     ) -> Option<(Model, Option<ThinkingLevel>, bool)> {
-        let available_models = self.model_registry.get_models();
+        let available_models = self.model_registry.models_snapshot();
         if available_models.len() <= 1 {
             return None;
         }

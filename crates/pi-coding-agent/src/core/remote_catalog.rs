@@ -460,7 +460,11 @@ mod tests {
         assert_eq!(summary.providers_updated, 1);
 
         // Remote model merged alongside the builtin model.
-        let ids: Vec<String> = registry.get_models().iter().map(|m| m.id.clone()).collect();
+        let ids: Vec<String> = registry
+            .models_snapshot()
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
         assert!(ids.contains(&"m1".to_string()));
         assert!(ids.contains(&"static".to_string()));
 

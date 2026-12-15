@@ -289,7 +289,7 @@ pub async fn run(args: &CliArgs) -> i32 {
     } else {
         let scoped = pi_coding_agent::core::model_resolver::resolve_model_scope(
             &args.models,
-            &model_registry.get_models(),
+            &model_registry.models_snapshot(),
         );
         Some(
             scoped
@@ -634,7 +634,7 @@ fn build_model_registry(args: &CliArgs) -> Result<ModelRegistry, String> {
             p.clone()
         } else if let Some(m) = &args.model {
             registry
-                .get_models()
+                .models_snapshot()
                 .iter()
                 .find(|m2| m2.id == *m)
                 .map(|m2| m2.provider.clone())
@@ -645,7 +645,7 @@ fn build_model_registry(args: &CliArgs) -> Result<ModelRegistry, String> {
         } else if !args.models.is_empty() {
             let scoped = pi_coding_agent::core::model_resolver::resolve_model_scope(
                 &args.models,
-                &registry.get_models(),
+                &registry.models_snapshot(),
             );
             scoped
                 .first()

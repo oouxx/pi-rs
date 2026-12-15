@@ -1422,6 +1422,14 @@ pub struct SessionManager {
     label_timestamps_by_id: HashMap<String, String>,
     leaf_id: Option<String>,
     last_run_prompt: Option<String>,
+    /// Cached edit-aware projected context, keyed by
+    /// `(file_entries.len(), leaf_id)` and cleared on wholesale replacement.
+    projection_cache: std::sync::Mutex<
+        Option<(
+            (usize, Option<String>),
+            Vec<pi_agent_core::types::AgentMessage>,
+        )>,
+    >,
 }
 
 impl SessionManager {
@@ -1465,6 +1473,7 @@ impl SessionManager {
             label_timestamps_by_id: HashMap::new(),
             leaf_id: None,
             last_run_prompt: None,
+            projection_cache: std::sync::Mutex::new(None),
         };
 
         if let Some(sf) = session_file {
@@ -1530,6 +1539,7 @@ impl SessionManager {
             label_timestamps_by_id: self.label_timestamps_by_id.clone(),
             leaf_id: self.leaf_id.clone(),
             last_run_prompt: self.last_run_prompt.clone(),
+            projection_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -1551,6 +1561,10 @@ impl SessionManager {
     /// the file (match TS #6793: avoid reading and parsing the session twice).
     fn set_session_file_with_entries(&mut self, resolved: &Path, entries: Vec<FileEntry>) {
         self.file_entries = entries;
+        *self
+            .projection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
         // If file was empty, initialize with a valid session header.
         // If non-empty but did not parse as a pi session, fail without modifying it.
@@ -1606,6 +1620,10 @@ impl SessionManager {
     }
 
     fn new_session(&mut self, options: Option<NewSessionOptions>) {
+        *self
+            .projection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Some(ref opt_id) = options.as_ref().and_then(|o| o.id.clone()) {
             assert_valid_session_id(opt_id);
         }
@@ -2256,11 +2274,23 @@ impl SessionManager {
 
     /// Finalized, edit-aware typed model context (TS projection `.messages`).
     pub fn build_projected_context_messages(&self) -> Vec<pi_agent_core::types::AgentMessage> {
-        crate::core::compaction::build_projected_context_messages(
+        let key = (self.file_entries.len(), self.leaf_id.clone());
+        if let Ok(cache) = self.projection_cache.lock() {
+            if let Some((cached_key, messages)) = cache.as_ref() {
+                if *cached_key == key {
+                    return messages.clone();
+                }
+            }
+        }
+        let messages = crate::core::compaction::build_projected_context_messages(
             &self.file_entries,
             &self.by_id,
             self.leaf_id.as_deref(),
-        )
+        );
+        if let Ok(mut cache) = self.projection_cache.lock() {
+            *cache = Some((key, messages.clone()));
+        }
+        messages
     }
 
     pub fn navigate_to(&mut self, entry_id: &str) -> bool {
@@ -2475,6 +2505,10 @@ impl SessionManager {
             new_file_entries.push(FileEntry::Entry(entry.clone()));
         }
         self.file_entries = new_file_entries;
+        *self
+            .projection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.session_id = new_id;
         self.session_file = Some(new_file.clone());
         self.rebuild_index();

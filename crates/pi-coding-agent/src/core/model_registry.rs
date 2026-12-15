@@ -16,7 +16,7 @@ pub struct ModelRegistry {
     /// Model list, shared across clones so registrations made through an
     /// extension hook are visible to the session holding another clone
     /// (TS keeps one `ModelRuntime` instance per session).
-    models: Arc<RwLock<Vec<Model>>>,
+    models: Arc<RwLock<Arc<Vec<Model>>>>,
     registered_providers: Arc<RwLock<HashMap<String, ProviderConfig>>>,
     /// Provider configs loaded from models.json (provider-level settings like baseUrl, apiKey, headers, etc.)
     models_json_providers: Arc<RwLock<HashMap<String, ProviderConfig>>>,
@@ -154,7 +154,7 @@ impl ModelRegistry {
         let models_path = config::get_models_path();
         let models_json_providers = Self::load_models_from_path(&mut models, &models_path, None);
         Self {
-            models: Arc::new(RwLock::new(models)),
+            models: Arc::new(RwLock::new(Arc::new(models))),
             registered_providers: Arc::new(RwLock::new(HashMap::new())),
             models_json_providers: Arc::new(RwLock::new(models_json_providers)),
             replaced_models: Arc::new(RwLock::new(HashMap::new())),
@@ -317,7 +317,7 @@ impl ModelRegistry {
         let mut models = builtin_models;
         let models_json_providers = Self::load_models_from_path(&mut models, models_path, None);
         Self {
-            models: Arc::new(RwLock::new(models)),
+            models: Arc::new(RwLock::new(Arc::new(models))),
             registered_providers: Arc::new(RwLock::new(HashMap::new())),
             models_json_providers: Arc::new(RwLock::new(models_json_providers)),
             replaced_models: Arc::new(RwLock::new(HashMap::new())),
@@ -388,11 +388,12 @@ impl ModelRegistry {
             );
             return result;
         }
-        let mut models = self
+        let mut models = (*self
             .models
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .as_ref()
+        .clone();
         let providers = Self::load_models_from_path(&mut models, &path, provider_filter.as_ref());
         if let Some(rx) = options.and_then(|o| o.signal.as_ref()) {
             if *rx.borrow() {
@@ -404,7 +405,7 @@ impl ModelRegistry {
             .models
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *models_guard = models;
+        *models_guard = Arc::new(models);
         let mut providers_guard = self
             .models_json_providers
             .write()
@@ -434,21 +435,24 @@ impl ModelRegistry {
     }
 
     pub fn find(&self, provider: &str, model_id: &str) -> Option<Model> {
-        let models = self
-            .models
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let models = self.models_snapshot();
         models
             .iter()
             .find(|m| m.provider == provider && m.id == model_id)
             .cloned()
     }
 
-    pub fn get_models(&self) -> Vec<Model> {
+    /// Shared snapshot of all models (cheap Arc clone; callers that only read
+    /// should prefer this over [`ModelRegistry::get_models`]).
+    pub fn models_snapshot(&self) -> Arc<Vec<Model>> {
         self.models
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn get_models(&self) -> Vec<Model> {
+        self.models_snapshot().as_ref().clone()
     }
 
     /// Merge remote-catalog models for a provider into the registry: replace
@@ -458,12 +462,13 @@ impl ModelRegistry {
             .models
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut list = (**models_lock).clone();
         let mut changed = 0;
         for model in models {
             if model.provider != provider {
                 continue;
             }
-            let existing = models_lock
+            let existing = list
                 .iter_mut()
                 .find(|m| m.provider == provider && m.id == model.id);
             match existing {
@@ -474,19 +479,19 @@ impl ModelRegistry {
                     }
                 }
                 None => {
-                    models_lock.push(model.clone());
+                    list.push(model.clone());
                     changed += 1;
                 }
             }
+        }
+        if changed > 0 {
+            *models_lock = Arc::new(list);
         }
         changed
     }
 
     pub fn get_models_for_provider(&self, provider: &str) -> Vec<Model> {
-        let models = self
-            .models
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let models = self.models_snapshot();
         models
             .iter()
             .filter(|m| m.provider == provider)
@@ -495,10 +500,7 @@ impl ModelRegistry {
     }
 
     pub fn get_providers(&self) -> Vec<String> {
-        let models = self
-            .models
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let models = self.models_snapshot();
         let mut providers: Vec<String> = models.iter().map(|m| m.provider.clone()).collect();
         providers.sort();
         providers.dedup();
@@ -506,10 +508,7 @@ impl ModelRegistry {
     }
 
     pub fn get_available(&self) -> Vec<Model> {
-        let models = self
-            .models
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let models = self.models_snapshot();
         models
             .iter()
             .filter(|m| self.has_configured_auth(m))
@@ -772,9 +771,7 @@ impl ModelRegistry {
                 .contains_key(provider_name);
             if !already_snapshotted {
                 let snapshot: Vec<Model> = self
-                    .models
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .models_snapshot()
                     .iter()
                     .filter(|m| m.provider == provider_name)
                     .cloned()
@@ -791,16 +788,20 @@ impl ModelRegistry {
                 .models
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            current.retain(|m| m.provider != provider_name);
-            current.extend(models);
+            let mut list = (**current).clone();
+            list.retain(|m| m.provider != provider_name);
+            list.extend(models);
+            *current = Arc::new(list);
         } else if let Some(ref base_url) = config.base_url {
             let mut current = self
                 .models
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for model in current.iter_mut().filter(|m| m.provider == provider_name) {
+            let mut list = (**current).clone();
+            for model in list.iter_mut().filter(|m| m.provider == provider_name) {
                 model.base_url = base_url.clone();
             }
+            *current = Arc::new(list);
         }
 
         self.registered_providers
@@ -829,9 +830,7 @@ impl ModelRegistry {
                 snapshot.clone()
             } else {
                 drop(replaced);
-                self.models
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                self.models_snapshot()
                     .iter()
                     .filter(|m| m.provider == provider_name)
                     .cloned()
@@ -909,8 +908,10 @@ impl ModelRegistry {
                 .models
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            current.retain(|m| m.provider != provider_name);
-            current.extend(previous);
+            let mut list = (**current).clone();
+            list.retain(|m| m.provider != provider_name);
+            list.extend(previous);
+            *current = Arc::new(list);
         }
     }
 

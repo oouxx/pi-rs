@@ -1420,6 +1420,12 @@ async fn run_loop(
                             if let Some(ctx) = update.context {
                                 current_context = Arc::new(ctx);
                             }
+                            if let Some(system_prompt) = update.system_prompt {
+                                Arc::make_mut(&mut current_context).system_prompt = system_prompt;
+                            }
+                            if let Some(tools) = update.tools {
+                                Arc::make_mut(&mut current_context).tools = Some(tools);
+                            }
                             prepared_messages = update.messages.unwrap_or_default();
                             if let Some(m) = update.model {
                                 config_model = m;
@@ -1552,7 +1558,7 @@ async fn run_loop(
                         let completed_turn = AgentTurnContext {
                             message: agent_msg.clone(),
                             tool_results: Vec::new(),
-                            context: (*current_context).clone(),
+                            context: Arc::clone(&current_context),
                             new_messages: new_messages.clone(),
                         };
                         let _ = finish_turn(completed_turn, signal.clone()).await;
@@ -1618,7 +1624,7 @@ async fn run_loop(
                 (need_finish_turn || need_prepare_next_turn).then(|| AgentTurnContext {
                     message: agent_msg.clone(),
                     tool_results: tool_results.clone(),
-                    context: (*current_context).clone(),
+                    context: Arc::clone(&current_context),
                     new_messages: new_messages.clone(),
                 });
 
@@ -3913,7 +3919,7 @@ mod tests {
         // no messages of its own.
         let prepare: PrepareNextTurnFn = Arc::new(move |turn: AgentTurnContext, _sig| {
             Box::pin(async move {
-                let mut context = turn.context;
+                let mut context = (*turn.context).clone();
                 context.tools = Some(vec![
                     dummy_agent_tool(
                         "read",

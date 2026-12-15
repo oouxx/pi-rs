@@ -2854,14 +2854,14 @@ async fn open_model_selector(
     if let Some(term) = search.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         // TS `findExactModelReferenceMatch` searches the model list even when
         // a provider is configured through a custom stream_fn.
-        let exact = sess
-            .get_model_registry()
-            .get_models()
-            .into_iter()
+        let snapshot = sess.get_model_registry().models_snapshot();
+        let exact = snapshot
+            .iter()
             .find(|choice| {
                 let provider_id = format!("{}/{}", choice.provider, choice.id);
                 provider_id.eq_ignore_ascii_case(term) || choice.id.eq_ignore_ascii_case(term)
-            });
+            })
+            .cloned();
         if let Some(choice) = exact {
             set_model_and_report(sess, result_tx, &choice.provider, &choice.id, false).await;
             return;
@@ -4272,11 +4272,25 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
                 )
             );
             let is_tick = matches!(&action, Action::Tick);
+            let sync_editor_text = matches!(
+                &action,
+                Action::Key(_)
+                    | Action::Agent(
+                        pi_tui::Msg::Paste(_)
+                            | pi_tui::Msg::SetEditorText(_)
+                            | pi_tui::Msg::EditorDone(_)
+                            | pi_tui::Msg::SecretInputDone
+                    )
+                    | Action::Ui(UiAction::SetEditorText(_))
+            );
             let outcome = update(&mut state, action);
             // Keep `ui.getEditorText` in sync with the live editor (the extension
             // API is synchronous, so it reads this handle instead of the state).
-            if let Ok(mut text) = editor_text_handle.lock() {
-                *text = state.model.input.value().to_string();
+            // Only actions that can change the editor text need a copy.
+            if sync_editor_text {
+                if let Ok(mut text) = editor_text_handle.lock() {
+                    *text = state.model.input.value().to_string();
+                }
             }
             redraw |= outcome.redraw;
             if is_tick {

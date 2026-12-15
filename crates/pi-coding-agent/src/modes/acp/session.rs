@@ -1536,7 +1536,7 @@ impl SessionTask {
         let model_options: Vec<acp::SessionConfigSelectOption> = self
             .session
             .get_model_registry()
-            .get_models()
+            .models_snapshot()
             .iter()
             .map(|m| {
                 let id = format!("{}/{}", m.provider, m.id);

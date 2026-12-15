@@ -18,9 +18,15 @@ use crate::core::extensions::ExtensionUIContext;
 use crate::core::model_resolver::DEFAULT_MODEL_PER_PROVIDER;
 use crate::core::provider_display_names::get_provider_display_name;
 use crate::core::session_manager::SessionManager;
+use crate::core::settings_manager::{
+    CacheWarmingMode, DefaultProjectTrust, FollowUpMode, SteeringMode, TransportSetting,
+};
 
 #[cfg(feature = "mcp")]
 mod mcp_ui;
+mod selectors;
+
+use selectors::{ModelChoice, SelectorItem, SelectorState, SessionChoice};
 
 const DOUBLE_CTRL_C_WINDOW_MS: u64 = 500;
 const SPINNER_TICK_MS: u64 = 100;
@@ -46,6 +52,33 @@ enum AgentCmd {
     CycleThinkingLevel,
     /// `/thinking <level>`: set an explicit thinking level.
     SetThinkingLevel(String),
+    /// `/thinking` / selector: open the thinking-level selector, or with a
+    /// search term validate + apply an explicit level (TS handleThinkingCommand).
+    OpenThinkingSelector(Option<String>),
+    /// Selector Ctrl+S: set the selected thinking level as default (persist).
+    SetDefaultThinkingLevel(String),
+    /// `/model` / Ctrl+L: open the model selector, or with a search term apply
+    /// an exact match / open prefilled (TS handleModelCommand).
+    OpenModelSelector(Option<String>),
+    /// Model selector Ctrl+S: select and persist the default model.
+    SetDefaultModel(String, String),
+    /// `/settings`: open the interactive settings selector.
+    OpenSettingsSelector,
+    /// `/resume` with no args: open the searchable session selector.
+    OpenSessionSelector,
+    /// `/theme` with no args / selector: open the theme selector.
+    OpenThemeSelector {
+        current: String,
+    },
+    /// Theme selection / `/theme <name>`: persist the settings value.
+    SetThemeSetting(String),
+    /// Ctrl+T / settings selector: persist `hideThinkingBlock`.
+    SetHideThinkingBlock(bool),
+    /// Settings selector value change: persist/apply one setting.
+    UpdateSetting {
+        id: String,
+        value: String,
+    },
     /// `/export [path]`: export the session to HTML.
     ExportSession(Option<String>),
     NewSession(Option<String>),
@@ -99,8 +132,6 @@ enum AgentCmd {
     ImportSession(String),
     /// `/debug`: print runtime/session diagnostics.
     DebugInfo,
-    /// `/settings`: print the effective settings summary.
-    SettingsSummary,
 }
 
 // ============================================================================
@@ -196,6 +227,9 @@ enum UiAction {
     },
     SetWorkingMessage(Option<String>),
     SetWorkingVisible(bool),
+    /// A built-in selector became available (models/settings/sessions were
+    /// loaded by the agent task) and should open in the dock panel.
+    OpenSelector(Box<SelectorState>),
     /// MCP manager events from async connection/sign-in work.
     #[cfg(feature = "mcp")]
     Mcp(mcp_ui::McpUiEvent),
@@ -493,6 +527,9 @@ struct AppState {
     /// 行级差分渲染器（对齐 TS TuiAltScreen.doRender）：整行比较、整行
     /// 重写，首帧/尺寸变化时全量清屏重绘。
     line_screen: pi_tui::line_screen::LineScreen,
+    /// Built-in interactive selector currently open (model/thinking/theme/
+    /// settings/session); rendered through `AppMode::Panel`.
+    selector: Option<SelectorState>,
 }
 
 impl AppState {
@@ -523,6 +560,7 @@ impl AppState {
             stream_started_at: None,
             last_status_refresh: Instant::now() - std::time::Duration::from_secs(10),
             line_screen: pi_tui::line_screen::LineScreen::new(),
+            selector: None,
         }
     }
 }
@@ -783,6 +821,9 @@ fn handle_ui_action(state: &mut AppState, action: UiAction) {
         UiAction::SetWorkingVisible(visible) => {
             app::update(&mut state.model, pi_tui::Msg::SetWorkingVisible(visible));
         }
+        UiAction::OpenSelector(selector) => {
+            open_selector(state, *selector);
+        }
         UiAction::Confirm {
             title,
             message,
@@ -867,6 +908,9 @@ fn handle_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> Vec<Effe
         pi_tui::AppMode::Editor { .. } => return handle_editor_key(state, key),
         pi_tui::AppMode::Secret { .. } => return handle_secret_key(state, key),
         pi_tui::AppMode::Panel { .. } => {
+            if state.selector.is_some() {
+                return handle_selector_key(state, key);
+            }
             #[cfg(feature = "mcp")]
             return handle_mcp_panel_key(state, key);
             #[cfg(not(feature = "mcp"))]
@@ -899,21 +943,55 @@ fn handle_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> Vec<Effe
                 vec![]
             }
         }
-        // Ctrl+L: clear screen
+        // Ctrl+L: TS `app.model.select` → open the searchable model selector.
         KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
-            app::update(&mut state.model, pi_tui::Msg::ClearScreen);
-            vec![]
+            vec![Effect::AgentCommand(AgentCmd::OpenModelSelector(None))]
         }
         // Ctrl+D 的 app.exit 拦截已移除（见 DEVIATIONS.md）：不退出，落
         // 到默认分支交给编辑器 readline 键位 delete-char-forward。
-        // Ctrl+P: cycle model (matching original Ctrl+P behavior)
+        // Ctrl+P: cycle model forward (TS app.model.cycleForward).
         KeyCode::Char('p') if key.modifiers == KeyModifiers::CONTROL => {
             vec![Effect::AgentCommand(AgentCmd::CycleModel("next".into()))]
         }
-        // Ctrl+T: cycle thinking level
-        KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
-            vec![Effect::AgentCommand(AgentCmd::CycleThinkingLevel)]
+        // Ctrl+Shift+P: cycle model backward (TS app.model.cycleBackward).
+        KeyCode::Char('P') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) => {
+            vec![Effect::AgentCommand(AgentCmd::CycleModel(
+                "previous".into(),
+            ))]
         }
+        KeyCode::Char('p') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) => {
+            vec![Effect::AgentCommand(AgentCmd::CycleModel(
+                "previous".into(),
+            ))]
+        }
+        // Shift+Tab: cycle thinking level (TS app.thinking.cycle).
+        KeyCode::BackTab => vec![Effect::AgentCommand(AgentCmd::CycleThinkingLevel)],
+        // Ctrl+T: toggle thinking block visibility + persist hideThinkingBlock
+        // (TS app.thinking.toggle → toggleThinkingBlockVisibility).
+        KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
+            let hidden = !state.model.hide_thinking;
+            app::update(&mut state.model, pi_tui::Msg::SetHideThinking(hidden));
+            state.model.push_message(
+                "system",
+                format!(
+                    "Thinking blocks: {}",
+                    if hidden { "hidden" } else { "visible" }
+                ),
+            );
+            vec![Effect::AgentCommand(AgentCmd::SetHideThinkingBlock(hidden))]
+        }
+        // Ctrl+S: save current thinking level as default (TS
+        // app.thinking.save). No-op without a known level.
+        KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => state
+            .model
+            .thinking_level
+            .clone()
+            .map(|level| {
+                vec![Effect::AgentCommand(AgentCmd::SetDefaultThinkingLevel(
+                    level,
+                ))]
+            })
+            .unwrap_or_default(),
         // NOTE: Ctrl+B is deliberately NOT bound here. TS binds cursorLeft to
         // ctrl+b and aborts bash with Esc, not Ctrl+B; intercepting it swallowed
         // middle-Ctrl+B (cursorLeft) as `AbortBash`.
@@ -1249,6 +1327,229 @@ fn handle_dialog_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> V
     vec![]
 }
 
+// ============================================================================
+// Built-in interactive selectors (model / thinking / theme / settings / session)
+// ============================================================================
+
+fn sync_selector_panel(state: &mut AppState) {
+    if let Some(selector) = &state.selector {
+        state.model.mode = pi_tui::AppMode::Panel {
+            panel: selector.panel(),
+        };
+    }
+}
+
+fn open_selector(state: &mut AppState, selector: SelectorState) {
+    state.selector = Some(selector);
+    sync_selector_panel(state);
+}
+
+fn close_selector(state: &mut AppState) {
+    state.selector = None;
+    state.model.mode = pi_tui::AppMode::Chat;
+}
+
+fn apply_theme_name(state: &mut AppState, name: &str) {
+    let theme = if name == "light" {
+        pi_tui::Theme::light()
+    } else {
+        pi_tui::Theme::default()
+    };
+    if state.model.theme.name != theme.name {
+        app::update(&mut state.model, pi_tui::Msg::SetTheme(theme));
+    }
+}
+
+/// Preview the highlighted theme while moving through the theme selector
+/// (TS `onThemePreview`).
+fn preview_selector_theme(state: &mut AppState) {
+    if let Some(name) = state
+        .selector
+        .as_ref()
+        .and_then(SelectorState::highlighted_theme)
+    {
+        apply_theme_name(state, &name);
+    }
+}
+
+/// Cancel the active selector; the theme selector restores the original theme
+/// (TS ThemeSubmenu cancel restores the pre-open setting).
+fn cancel_selector(state: &mut AppState) {
+    let original = state
+        .selector
+        .as_ref()
+        .and_then(SelectorState::theme_original);
+    if let Some(name) = original {
+        apply_theme_name(state, &name);
+    }
+    close_selector(state);
+}
+
+/// Activate the highlighted selector row (Enter).
+fn activate_selector(state: &mut AppState) -> Vec<Effect> {
+    let Some(selector) = state.selector.as_ref() else {
+        return vec![];
+    };
+    let kind = selector.kind.clone();
+    let item = selector.selected_item().cloned();
+    match kind {
+        selectors::SelectorKind::Model { .. } => {
+            let Some(item) = item else {
+                return vec![];
+            };
+            close_selector(state);
+            if let Some((provider, id)) = item.value.split_once('/') {
+                vec![Effect::AgentCommand(AgentCmd::SetModel(
+                    provider.to_string(),
+                    id.to_string(),
+                ))]
+            } else {
+                vec![]
+            }
+        }
+        selectors::SelectorKind::Thinking => {
+            let Some(item) = item else {
+                return vec![];
+            };
+            close_selector(state);
+            vec![Effect::AgentCommand(AgentCmd::SetThinkingLevel(item.value))]
+        }
+        selectors::SelectorKind::Theme { .. } => {
+            let Some(item) = item else {
+                return vec![];
+            };
+            apply_theme_name(state, &item.value);
+            close_selector(state);
+            vec![Effect::AgentCommand(AgentCmd::SetThemeSetting(item.value))]
+        }
+        selectors::SelectorKind::Settings => {
+            // Enter cycles the selected setting forward (SettingsList).
+            let next = state
+                .selector
+                .as_mut()
+                .and_then(|selector| selector.cycle_setting(1));
+            sync_selector_panel(state);
+            next.map(|(id, value)| Effect::AgentCommand(AgentCmd::UpdateSetting { id, value }))
+                .into_iter()
+                .collect()
+        }
+        selectors::SelectorKind::Session => {
+            let Some(item) = item else {
+                return vec![];
+            };
+            close_selector(state);
+            vec![Effect::AgentCommand(AgentCmd::ResumeList(Some(item.value)))]
+        }
+    }
+}
+
+/// Ctrl+S in model/thinking selectors: select and persist as default.
+fn activate_selector_default(state: &mut AppState) -> Vec<Effect> {
+    let Some(selector) = state.selector.as_ref() else {
+        return vec![];
+    };
+    let kind = selector.kind.clone();
+    let item = selector.selected_item().cloned();
+    let Some(item) = item else {
+        return vec![];
+    };
+    match kind {
+        selectors::SelectorKind::Model { .. } => {
+            close_selector(state);
+            if let Some((provider, id)) = item.value.split_once('/') {
+                vec![Effect::AgentCommand(AgentCmd::SetDefaultModel(
+                    provider.to_string(),
+                    id.to_string(),
+                ))]
+            } else {
+                vec![]
+            }
+        }
+        selectors::SelectorKind::Thinking => {
+            close_selector(state);
+            vec![Effect::AgentCommand(AgentCmd::SetDefaultThinkingLevel(
+                item.value,
+            ))]
+        }
+        _ => vec![],
+    }
+}
+
+/// Keys while a built-in selector panel is open.
+fn handle_selector_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> Vec<Effect> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return vec![];
+    }
+    match key.code {
+        KeyCode::Esc => {
+            cancel_selector(state);
+            vec![]
+        }
+        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+            cancel_selector(state);
+            vec![]
+        }
+        KeyCode::Up => {
+            if let Some(selector) = state.selector.as_mut() {
+                selector.move_selection(-1);
+            }
+            preview_selector_theme(state);
+            sync_selector_panel(state);
+            vec![]
+        }
+        KeyCode::Down => {
+            if let Some(selector) = state.selector.as_mut() {
+                selector.move_selection(1);
+            }
+            preview_selector_theme(state);
+            sync_selector_panel(state);
+            vec![]
+        }
+        KeyCode::Enter => activate_selector(state),
+        KeyCode::Left | KeyCode::Right => {
+            let delta = if key.code == KeyCode::Left { -1 } else { 1 };
+            let next = state
+                .selector
+                .as_mut()
+                .and_then(|selector| selector.cycle_setting(delta));
+            sync_selector_panel(state);
+            next.map(|(id, value)| Effect::AgentCommand(AgentCmd::UpdateSetting { id, value }))
+                .into_iter()
+                .collect()
+        }
+        KeyCode::Backspace => {
+            if let Some(selector) = state.selector.as_mut() {
+                selector.backspace();
+            }
+            sync_selector_panel(state);
+            vec![]
+        }
+        KeyCode::Tab => {
+            if let Some(selector) = state.selector.as_mut() {
+                selector.toggle_model_scope();
+            }
+            sync_selector_panel(state);
+            vec![]
+        }
+        KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
+            activate_selector_default(state)
+        }
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            if let Some(selector) = state.selector.as_mut() {
+                selector.push_char(c);
+            }
+            sync_selector_panel(state);
+            vec![]
+        }
+        _ => vec![],
+    }
+}
+
 /// Keys while an extension select dialog is visible.
 fn handle_select_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> Vec<Effect> {
     use crossterm::event::KeyCode;
@@ -1442,35 +1743,26 @@ fn slash_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             }
         }
         "/model" => {
-            if let Some(eq_idx) = args.find('/') {
-                let provider = args[..eq_idx].to_string();
-                let model_id = args[eq_idx + 1..].to_string();
-                system(state, format!("Switching to {provider}/{model_id}..."));
-                vec![Effect::AgentCommand(AgentCmd::SetModel(provider, model_id))]
+            let search = args.trim();
+            if search.is_empty() {
+                vec![Effect::AgentCommand(AgentCmd::OpenModelSelector(None))]
             } else {
-                // Malformed: give the user the syntax instead of silently
-                // dropping the input (regression: the prompt used to be
-                // cleared with no feedback).
-                system(state, "Usage: /model <provider>/<model-id>".into());
-                vec![]
+                // TS `handleModelCommand(searchTerm)`: exact match switches
+                // immediately, otherwise the selector opens prefilled with
+                // the search term.
+                vec![Effect::AgentCommand(AgentCmd::OpenModelSelector(Some(
+                    search.to_string(),
+                )))]
             }
         }
         "/thinking" => {
             let level = args.trim().to_lowercase();
             if level.is_empty() {
-                vec![Effect::AgentCommand(AgentCmd::CycleThinkingLevel)]
-            } else if ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-                .contains(&level.as_str())
-            {
-                vec![Effect::AgentCommand(AgentCmd::SetThinkingLevel(level))]
+                vec![Effect::AgentCommand(AgentCmd::OpenThinkingSelector(None))]
             } else {
-                system(
-                    state,
-                    format!(
-                        "Unknown thinking level '{args}'. Valid: off, minimal, low, medium, high, xhigh, max"
-                    ),
-                );
-                vec![]
+                vec![Effect::AgentCommand(AgentCmd::OpenThinkingSelector(Some(
+                    level,
+                )))]
             }
         }
         "/export" => {
@@ -1484,10 +1776,16 @@ fn slash_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         // Recognized commands that this build does not implement yet must not
         // be sent to the model as ordinary user text (v0.87.1 handles them in
         // interactive-mode.ts).
-        "/settings" => vec![Effect::AgentCommand(AgentCmd::SettingsSummary)],
-        "/resume" => vec![Effect::AgentCommand(AgentCmd::ResumeList(
-            (!args.trim().is_empty()).then(|| args.trim().to_string()),
-        ))],
+        "/settings" => vec![Effect::AgentCommand(AgentCmd::OpenSettingsSelector)],
+        "/resume" => {
+            if args.trim().is_empty() {
+                vec![Effect::AgentCommand(AgentCmd::OpenSessionSelector)]
+            } else {
+                vec![Effect::AgentCommand(AgentCmd::ResumeList(Some(
+                    args.trim().to_string(),
+                )))]
+            }
+        }
         "/import" => {
             if args.trim().is_empty() {
                 system(state, "Usage: /import <path.jsonl>".into());
@@ -1501,48 +1799,38 @@ fn slash_command(state: &mut AppState, text: &str) -> Vec<Effect> {
         "/debug" => vec![Effect::AgentCommand(AgentCmd::DebugInfo)],
         "/session" => vec![Effect::AgentCommand(AgentCmd::SessionStatus)],
         "/theme" => {
-            // Switch the active palette. `/theme` toggles dark/light;
-            // `/theme dark` / `/theme light` (or any prefix) picks one
-            // explicitly. Unknown names report the valid choices instead
-            // of silently doing nothing.
-            let toggled = |state: &mut AppState| {
-                let next = if state.model.theme.name == "dark" {
-                    pi_tui::Theme::light()
-                } else {
-                    pi_tui::Theme::default()
-                };
-                let name = next.name;
-                app::update(&mut state.model, pi_tui::Msg::SetTheme(next));
-                system(state, format!("Theme switched to {name}"));
-            };
+            // `/theme` without args opens the interactive theme selector
+            // (TS ThemeSelectorComponent); `/theme dark|light` (or a prefix)
+            // switches immediately and persists the setting.
             let arg = args.trim().to_lowercase();
-            match arg.as_str() {
-                "" => toggled(state),
-                // 前缀匹配：参数是主题名的前缀即可（`/theme lig` → light），
-                // 而不是参数以主题名开头。"dark"/"light" 无公共前缀，
-                // 不会歧义；参数为 "" 已被上一分支截走。
-                a if "dark".starts_with(a) => {
-                    app::update(
-                        &mut state.model,
-                        pi_tui::Msg::SetTheme(pi_tui::Theme::default()),
-                    );
-                    system(state, "Theme switched to dark".into());
+            if arg.is_empty() {
+                return vec![Effect::AgentCommand(AgentCmd::OpenThemeSelector {
+                    current: state.model.theme.name.to_string(),
+                })];
+            }
+            let selected = if "dark".starts_with(&arg) {
+                Some("dark")
+            } else if "light".starts_with(&arg) {
+                Some("light")
+            } else {
+                None
+            };
+            match selected {
+                Some(name) => {
+                    apply_theme_name(state, name);
+                    system(state, format!("Theme switched to {name}"));
+                    vec![Effect::AgentCommand(AgentCmd::SetThemeSetting(
+                        name.to_string(),
+                    ))]
                 }
-                a if "light".starts_with(a) => {
-                    app::update(
-                        &mut state.model,
-                        pi_tui::Msg::SetTheme(pi_tui::Theme::light()),
-                    );
-                    system(state, "Theme switched to light".into());
-                }
-                _ => {
+                None => {
                     system(
                         state,
                         format!("Unknown theme '{args}'. Usage: /theme [dark|light]"),
                     );
+                    vec![]
                 }
             }
-            vec![]
         }
         "/compact" => {
             // TS handleCompactCommand：错误/结果经 CompactionEnd 事件回显
@@ -1561,7 +1849,7 @@ fn slash_command(state: &mut AppState, text: &str) -> Vec<Effect> {
             vec![Effect::Compact { instructions }]
         }
         "/help" => {
-            let mut help = "Commands: /new, /name <name>, /model <provider>/<id>, /compact [instructions], /theme [dark|light], /login <provider>, /logout [provider], /help, /quit".to_string();
+            let mut help = "Commands: /new, /name <name>, /model [search], /thinking [level], /settings, /resume [id], /compact [instructions], /theme [dark|light], /login <provider>, /logout [provider], /help, /quit".to_string();
             if !state.ext_commands.is_empty() {
                 help.push_str(&format!("\nExtension: /{}", state.ext_commands.join(", /")));
             }
@@ -2518,6 +2806,498 @@ fn install_custom_tool_render(
     )));
 }
 
+// ============================================================================
+// Selector data loading / settings application (agent task side)
+// ============================================================================
+
+fn parse_transport_setting(value: &str) -> TransportSetting {
+    match value {
+        "sse" => TransportSetting::Sse,
+        "websocket" => TransportSetting::Websocket,
+        "websocket-cached" => TransportSetting::WebsocketCached,
+        _ => TransportSetting::Auto,
+    }
+}
+
+fn transport_setting_name(value: &TransportSetting) -> &'static str {
+    match value {
+        TransportSetting::Sse => "sse",
+        TransportSetting::Websocket => "websocket",
+        TransportSetting::WebsocketCached => "websocket-cached",
+        TransportSetting::Auto => "auto",
+    }
+}
+
+fn parse_cache_warming(value: &str) -> CacheWarmingMode {
+    match value {
+        "off" => CacheWarmingMode::Off,
+        "idle" => CacheWarmingMode::Idle,
+        _ => CacheWarmingMode::Streaming,
+    }
+}
+
+fn cache_warming_name(value: CacheWarmingMode) -> &'static str {
+    match value {
+        CacheWarmingMode::Off => "off",
+        CacheWarmingMode::Streaming => "streaming",
+        CacheWarmingMode::Idle => "idle",
+    }
+}
+
+fn parse_project_trust(value: &str) -> DefaultProjectTrust {
+    match value {
+        "ask" => DefaultProjectTrust::Ask,
+        "never" => DefaultProjectTrust::Never,
+        _ => DefaultProjectTrust::Always,
+    }
+}
+
+fn project_trust_name(value: &DefaultProjectTrust) -> &'static str {
+    match value {
+        DefaultProjectTrust::Ask => "ask",
+        DefaultProjectTrust::Always => "always",
+        DefaultProjectTrust::Never => "never",
+    }
+}
+
+async fn set_model_and_report(
+    sess: &AgentSession,
+    result_tx: &tokio::sync::mpsc::UnboundedSender<pi_tui::Msg>,
+    provider: &str,
+    model_id: &str,
+    persist: bool,
+) {
+    let model = sess.get_model_registry().find(provider, model_id);
+    let Some(model) = model else {
+        let _ = result_tx.send(pi_tui::Msg::NewMessage(
+            "system".into(),
+            format!("Model not found: {provider}/{model_id}"),
+        ));
+        return;
+    };
+    let using_subscription = sess.get_model_registry().is_using_subscription(&model);
+    let model_reasoning = model.reasoning;
+    let model_context_window = model.context_window;
+    match sess.set_model(model, persist).await {
+        Ok(()) => {
+            let _ = result_tx.send(pi_tui::Msg::SetModelName(model_id.to_string()));
+            let _ = result_tx.send(pi_tui::Msg::SetProvider(Some(provider.to_string())));
+            let _ = result_tx.send(pi_tui::Msg::SetReasoning(model_reasoning));
+            let _ = result_tx.send(pi_tui::Msg::SetUsingSubscription(using_subscription));
+            let _ = result_tx.send(pi_tui::Msg::SetContextWindow(model_context_window));
+            let label = if persist {
+                format!("Default model: {provider}/{model_id}")
+            } else {
+                format!("Switched to {provider}/{model_id}")
+            };
+            let _ = result_tx.send(pi_tui::Msg::NewMessage("system".into(), label));
+        }
+        Err(e) => {
+            let _ = result_tx.send(pi_tui::Msg::NewMessage(
+                "system".into(),
+                format!("Failed to switch model: {e}"),
+            ));
+        }
+    }
+}
+
+async fn build_model_choices(sess: &AgentSession) -> Vec<ModelChoice> {
+    let state = sess.get_state().await;
+    let current = format!("{}/{}", state.model.provider, state.model.id);
+    let default = sess
+        .with_settings(|sm| {
+            sm.get_default_provider()
+                .zip(sm.get_default_model())
+                .map(|(provider, id)| format!("{provider}/{id}"))
+        })
+        .flatten();
+    let mut choices: Vec<ModelChoice> = Vec::new();
+    let mut push_choice = |model: &pi_agent_core::pi_ai_types::Model, scoped: bool| {
+        let key = format!("{}/{}", model.provider, model.id);
+        if let Some(existing) = choices
+            .iter_mut()
+            .find(|choice| choice.provider == model.provider && choice.id == model.id)
+        {
+            existing.scoped |= scoped;
+            return;
+        }
+        choices.push(ModelChoice {
+            provider: model.provider.clone(),
+            id: model.id.clone(),
+            scoped,
+            current: key == current,
+            default: default.as_deref() == Some(key.as_str()),
+        });
+    };
+    for model in sess.get_model_registry().get_available() {
+        push_choice(&model, false);
+    }
+    for (model, _level) in sess.get_scoped_models() {
+        push_choice(model, true);
+    }
+    // Keep the active model visible even if its provider is not in the
+    // configured-auth snapshot (e.g. custom stream_fn providers).
+    push_choice(&state.model, false);
+    choices
+}
+
+async fn open_model_selector(
+    sess: &AgentSession,
+    result_tx: &tokio::sync::mpsc::UnboundedSender<pi_tui::Msg>,
+    ui_tx: &tokio::sync::mpsc::UnboundedSender<UiAction>,
+    search: Option<String>,
+) {
+    if let Some(term) = search.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        // TS `findExactModelReferenceMatch` searches the model list even when
+        // a provider is configured through a custom stream_fn.
+        let exact = sess
+            .get_model_registry()
+            .get_models()
+            .into_iter()
+            .find(|choice| {
+                let provider_id = format!("{}/{}", choice.provider, choice.id);
+                provider_id.eq_ignore_ascii_case(term) || choice.id.eq_ignore_ascii_case(term)
+            });
+        if let Some(choice) = exact {
+            set_model_and_report(sess, result_tx, &choice.provider, &choice.id, false).await;
+            return;
+        }
+    }
+    let choices = build_model_choices(sess).await;
+    let _ = ui_tx.send(UiAction::OpenSelector(Box::new(SelectorState::model(
+        choices, search,
+    ))));
+}
+
+async fn open_thinking_selector(
+    sess: &AgentSession,
+    result_tx: &tokio::sync::mpsc::UnboundedSender<pi_tui::Msg>,
+    ui_tx: &tokio::sync::mpsc::UnboundedSender<UiAction>,
+    search: Option<String>,
+) {
+    let levels: Vec<String> = sess
+        .get_available_thinking_levels()
+        .await
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if let Some(term) = search
+        .as_deref()
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+    {
+        let normalized = term.to_lowercase();
+        let matched = levels
+            .iter()
+            .find(|level| level.to_lowercase() == normalized)
+            .cloned();
+        match matched {
+            Some(level) => {
+                sess.set_thinking_level(&level, false).await;
+                let _ = result_tx.send(pi_tui::Msg::SetThinkingLevel(Some(level.clone())));
+                let _ = result_tx.send(pi_tui::Msg::NewMessage(
+                    "system".into(),
+                    format!("Thinking level: {level}"),
+                ));
+            }
+            None => {
+                let _ = result_tx.send(pi_tui::Msg::NewMessage(
+                    "system".into(),
+                    format!(
+                        "Unknown thinking level \"{term}\". Available levels: {}.",
+                        if levels.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            levels.join(", ")
+                        }
+                    ),
+                ));
+            }
+        }
+        return;
+    }
+    let current = sess.get_thinking_level().await;
+    let default_level = sess
+        .with_settings(|sm| sm.get_default_thinking_level().map(str::to_string))
+        .flatten();
+    let selector = SelectorState::thinking(&current, &levels, default_level.as_deref());
+    let _ = ui_tx.send(UiAction::OpenSelector(Box::new(selector)));
+}
+
+fn settings_selector_items(sess: &AgentSession) -> Vec<SelectorItem> {
+    let auto_compact = sess.auto_compaction_enabled();
+    let snapshot = sess
+        .with_settings(|sm| {
+            let steering = match sm.get_steering_mode() {
+                SteeringMode::All => "all",
+                SteeringMode::OneAtATime => "one-at-a-time",
+            };
+            let follow_up = match sm.get_follow_up_mode() {
+                FollowUpMode::All => "all",
+                FollowUpMode::OneAtATime => "one-at-a-time",
+            };
+            (
+                steering,
+                follow_up,
+                transport_setting_name(&sm.get_transport()),
+                cache_warming_name(sm.get_cache_warming_mode()),
+                sm.get_hide_thinking_block(),
+                sm.get_theme_setting().unwrap_or("dark").to_string(),
+                sm.get_default_thinking_level()
+                    .unwrap_or(crate::core::defaults::DEFAULT_THINKING_LEVEL)
+                    .to_string(),
+                sm.get_quiet_startup(),
+                project_trust_name(&sm.get_default_project_trust()),
+                sm.get_show_cache_miss_notices(),
+            )
+        })
+        .unwrap_or((
+            "one-at-a-time",
+            "one-at-a-time",
+            "auto",
+            "streaming",
+            false,
+            "dark".to_string(),
+            crate::core::defaults::DEFAULT_THINKING_LEVEL.to_string(),
+            false,
+            "always",
+            false,
+        ));
+    let (
+        steering,
+        follow_up,
+        transport,
+        cache_warming,
+        hide_thinking,
+        theme,
+        default_thinking,
+        quiet_startup,
+        project_trust,
+        cache_miss_notices,
+    ) = snapshot;
+    let theme = if theme == "light" { "light" } else { "dark" };
+    let fullscreen_copy = sess.get_fullscreen_copy_on_select();
+    let autocomplete = sess.get_autocomplete_max_visible().to_string();
+    let skill_commands = sess.get_enable_skill_commands();
+    let boolean = |value: bool| if value { "true" } else { "false" };
+    vec![
+        SelectorItem::setting(
+            "autocompact",
+            "Auto-compact",
+            "Automatically compact context when it gets too large",
+            &["true", "false"],
+            boolean(auto_compact),
+        ),
+        SelectorItem::setting(
+            "steering-mode",
+            "Steering mode",
+            "Enter while streaming queues steering messages",
+            &["one-at-a-time", "all"],
+            steering,
+        ),
+        SelectorItem::setting(
+            "follow-up-mode",
+            "Follow-up mode",
+            "Alt+Enter queues follow-up messages until the agent stops",
+            &["one-at-a-time", "all"],
+            follow_up,
+        ),
+        SelectorItem::setting(
+            "transport",
+            "Transport",
+            "Preferred transport for providers that support multiple transports",
+            &["sse", "websocket", "websocket-cached", "auto"],
+            transport,
+        ),
+        SelectorItem::setting(
+            "cache-warming-mode",
+            "Cache warming",
+            "Prompt cache warming mode",
+            &["off", "streaming", "idle"],
+            cache_warming,
+        ),
+        SelectorItem::setting(
+            "theme",
+            "Theme",
+            "Color theme for the interface",
+            &["dark", "light"],
+            theme,
+        ),
+        SelectorItem::setting(
+            "hide-thinking",
+            "Hide thinking",
+            "Hide thinking blocks in assistant responses",
+            &["true", "false"],
+            boolean(hide_thinking),
+        ),
+        SelectorItem::setting(
+            "default-thinking-level",
+            "Default thinking level",
+            "Default reasoning effort for new sessions",
+            &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            &default_thinking,
+        ),
+        SelectorItem::setting(
+            "fullscreen-copy-on-select",
+            "Fullscreen copy on select",
+            "Automatically copy selected text on mouse release; disable to copy with Ctrl+X",
+            &["true", "false"],
+            boolean(fullscreen_copy),
+        ),
+        SelectorItem::setting(
+            "autocomplete-max-visible",
+            "Autocomplete max items",
+            "Max visible items in autocomplete dropdown (3-20)",
+            &["3", "5", "7", "10", "15", "20"],
+            &autocomplete,
+        ),
+        SelectorItem::setting(
+            "skill-commands",
+            "Skill commands",
+            "Register skills as /skill:name commands",
+            &["true", "false"],
+            boolean(skill_commands),
+        ),
+        SelectorItem::setting(
+            "quiet-startup",
+            "Quiet startup",
+            "Disable verbose printing at startup",
+            &["true", "false"],
+            boolean(quiet_startup),
+        ),
+        SelectorItem::setting(
+            "default-project-trust",
+            "Default project trust",
+            "Fallback behavior when no extension or saved trust decision decides project trust",
+            &["ask", "always", "never"],
+            project_trust,
+        ),
+        SelectorItem::setting(
+            "cache-miss-notices",
+            "Cache miss notices",
+            "Show transcript notices for cache costs and provider recovery diagnostics",
+            &["true", "false"],
+            boolean(cache_miss_notices),
+        ),
+    ]
+}
+
+async fn open_session_selector(
+    sess: &AgentSession,
+    ui_tx: &tokio::sync::mpsc::UnboundedSender<UiAction>,
+) {
+    let cwd = sess.get_cwd().to_string();
+    let current_id = sess.get_session_id().to_string();
+    let sessions = SessionManager::list(&cwd, None).await;
+    let choices = sessions
+        .into_iter()
+        .map(|info| SessionChoice {
+            id: info.id,
+            name: info.name,
+            path: info.path.to_string_lossy().to_string(),
+            modified: info.modified.format("%Y-%m-%d %H:%M").to_string(),
+            message_count: info.message_count,
+            first_message: info.first_message,
+            all_messages_text: info.all_messages_text,
+            cwd: info.cwd,
+            current: false,
+        })
+        .map(|mut choice| {
+            choice.current = choice.id == current_id;
+            choice
+        })
+        .collect();
+    let selector = SelectorState::session(choices);
+    let _ = ui_tx.send(UiAction::OpenSelector(Box::new(selector)));
+}
+
+async fn apply_setting_update(
+    sess: &AgentSession,
+    result_tx: &tokio::sync::mpsc::UnboundedSender<pi_tui::Msg>,
+    completion_sources: &Arc<CompletionSources>,
+    model_snapshot: &CompletionModelSnapshot,
+    id: &str,
+    value: &str,
+) {
+    match id {
+        "autocompact" => {
+            let enabled = value == "true";
+            sess.set_auto_compaction_enabled(enabled);
+            let _ = result_tx.send(pi_tui::Msg::SetAutoCompact(enabled));
+        }
+        "steering-mode" => {
+            let mode = if value == "all" {
+                pi_agent_core::types::QueueMode::All
+            } else {
+                pi_agent_core::types::QueueMode::OneAtATime
+            };
+            sess.set_steering_mode(mode).await;
+        }
+        "follow-up-mode" => {
+            let mode = if value == "all" {
+                pi_agent_core::types::QueueMode::All
+            } else {
+                pi_agent_core::types::QueueMode::OneAtATime
+            };
+            sess.set_follow_up_mode(mode).await;
+        }
+        "transport" => {
+            sess.with_settings(|sm| sm.set_transport(parse_transport_setting(value)));
+        }
+        "cache-warming-mode" => {
+            sess.with_settings(|sm| sm.set_cache_warming_mode(parse_cache_warming(value)));
+        }
+        "theme" => {
+            sess.set_theme_setting(value);
+            let theme = if value == "light" {
+                pi_tui::Theme::light()
+            } else {
+                pi_tui::Theme::default()
+            };
+            let _ = result_tx.send(pi_tui::Msg::SetTheme(theme));
+        }
+        "hide-thinking" => {
+            let hidden = value == "true";
+            sess.with_settings(|sm| sm.set_hide_thinking_block(hidden));
+            let _ = result_tx.send(pi_tui::Msg::SetHideThinking(hidden));
+        }
+        "default-thinking-level" => {
+            sess.with_settings(|sm| sm.set_default_thinking_level(value));
+        }
+        "fullscreen-copy-on-select" => {
+            let enabled = value == "true";
+            sess.set_fullscreen_copy_on_select(enabled);
+            let _ = result_tx.send(pi_tui::Msg::SetCopyOnSelect(enabled));
+        }
+        "autocomplete-max-visible" => {
+            if let Ok(max) = value.parse::<u32>() {
+                sess.with_settings(|sm| sm.set_autocomplete_max_visible(max));
+                let _ = result_tx.send(pi_tui::Msg::SetCompletionMaxVisible(max as usize));
+            }
+        }
+        "skill-commands" => {
+            let enabled = value == "true";
+            sess.with_settings(|sm| sm.set_enable_skill_commands(enabled));
+            let commands = build_completion_commands(sess, model_snapshot.clone());
+            if let Ok(mut slot) = completion_sources.commands.write() {
+                *slot = commands.clone();
+            }
+            let _ = result_tx.send(pi_tui::Msg::SetCompletionCommands(commands));
+        }
+        "quiet-startup" => {
+            sess.with_settings(|sm| sm.set_quiet_startup(value == "true"));
+        }
+        "default-project-trust" => {
+            let trust = parse_project_trust(value);
+            sess.with_settings(|sm| sm.set_default_project_trust(trust));
+        }
+        "cache-miss-notices" => {
+            sess.with_settings(|sm| sm.set_show_cache_miss_notices(value == "true"));
+        }
+        _ => {}
+    }
+}
+
 fn spawn_agent_command_task(
     session: Arc<Mutex<AgentSession>>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<AgentCmd>,
@@ -2528,6 +3308,7 @@ fn spawn_agent_command_task(
     tool_renders: Arc<
         std::sync::RwLock<std::collections::HashMap<String, pi_extension_api::ToolRenderFn>>,
     >,
+    ui_tx: tokio::sync::mpsc::UnboundedSender<UiAction>,
 ) {
     tokio::spawn(async move {
         while !exit_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2578,47 +3359,58 @@ fn spawn_agent_command_task(
                         }
                         AgentCmd::AbortBash => sess.abort().await,
                         AgentCmd::SetModel(provider, model_id) => {
-                            // Resolve the full model from the registry (TS
-                            // `findExactModelMatch`); a hand-built Model with an empty
-                            // `api` would panic in pi-ai on the next send.
-                            let model = sess.get_model_registry().find(&provider, &model_id);
-                            let Some(model) = model else {
-                                let _ = result_tx.send(pi_tui::Msg::NewMessage(
-                                    "system".into(),
-                                    format!("Model not found: {provider}/{model_id}"),
-                                ));
-                                continue;
-                            };
-                            let using_subscription = sess.get_model_registry().is_using_subscription(&model);
-                            // Capture the selected model's real capabilities
-                            // before `set_model` consumes it; hardcoding
-                            // `false`/`128000` made reasoning models and
-                            // non-128k windows display the wrong footer.
-                            let model_reasoning = model.reasoning;
-                            let model_context_window = model.context_window;
-                            // Surface the outcome (the slash command already
-                            // claimed success optimistically; set_model can
-                            // fail on auth, and a silent drop left the footer
-                            // model name stale).
-                            match sess.set_model(model, false).await {
-                                Ok(()) => {
-                                    let _ = result_tx.send(pi_tui::Msg::SetModelName(model_id.clone()));
-                                    let _ = result_tx.send(pi_tui::Msg::SetProvider(Some(provider.clone())));
-                                    let _ = result_tx.send(pi_tui::Msg::SetReasoning(model_reasoning));
-                                    let _ = result_tx.send(pi_tui::Msg::SetUsingSubscription(using_subscription));
-                                    let _ = result_tx.send(pi_tui::Msg::SetContextWindow(model_context_window));
-                                    let _ = result_tx.send(pi_tui::Msg::NewMessage(
-                                        "system".into(),
-                                        format!("Switched to {provider}/{model_id}"),
-                                    ));
-                                }
-                                Err(e) => {
-                                    let _ = result_tx.send(pi_tui::Msg::NewMessage(
-                                        "system".into(),
-                                        format!("Failed to switch model: {e}"),
-                                    ));
-                                }
-                            }
+                            set_model_and_report(&sess, &result_tx, &provider, &model_id, false)
+                                .await;
+                        }
+                        AgentCmd::SetDefaultModel(provider, model_id) => {
+                            set_model_and_report(&sess, &result_tx, &provider, &model_id, true)
+                                .await;
+                        }
+                        AgentCmd::OpenModelSelector(search) => {
+                            open_model_selector(&sess, &result_tx, &ui_tx, search).await;
+                        }
+                        AgentCmd::OpenThinkingSelector(search) => {
+                            open_thinking_selector(&sess, &result_tx, &ui_tx, search).await;
+                        }
+                        AgentCmd::SetDefaultThinkingLevel(level) => {
+                            sess.set_thinking_level(&level, true).await;
+                            let _ = result_tx
+                                .send(pi_tui::Msg::SetThinkingLevel(Some(level.clone())));
+                            let _ = result_tx.send(pi_tui::Msg::NewMessage(
+                                "system".into(),
+                                format!("Default thinking level: {level}"),
+                            ));
+                        }
+                        AgentCmd::OpenSettingsSelector => {
+                            let items = settings_selector_items(&sess);
+                            let _ = ui_tx.send(UiAction::OpenSelector(Box::new(
+                                SelectorState::settings(items),
+                            )));
+                        }
+                        AgentCmd::OpenSessionSelector => {
+                            open_session_selector(&sess, &ui_tx).await;
+                        }
+                        AgentCmd::OpenThemeSelector { current } => {
+                            let _ = ui_tx.send(UiAction::OpenSelector(Box::new(
+                                SelectorState::theme(&current),
+                            )));
+                        }
+                        AgentCmd::SetThemeSetting(name) => {
+                            sess.set_theme_setting(&name);
+                        }
+                        AgentCmd::SetHideThinkingBlock(hidden) => {
+                            sess.with_settings(|sm| sm.set_hide_thinking_block(hidden));
+                        }
+                        AgentCmd::UpdateSetting { id, value } => {
+                            apply_setting_update(
+                                &sess,
+                                &result_tx,
+                                &completion_sources,
+                                &model_snapshot,
+                                &id,
+                                &value,
+                            )
+                            .await;
                         }
                         AgentCmd::CycleModel(direction) => {
                             // Cycle through available models (real API) and
@@ -2772,21 +3564,6 @@ fn spawn_agent_command_task(
                                 sess.get_cwd(),
                                 sess.get_session_id(),
                                 session_file
-                            );
-                            let _ = result_tx.send(pi_tui::Msg::NewMessage("system".into(), text));
-                        }
-                        AgentCmd::SettingsSummary => {
-                            let text = format!(
-                                "Settings (effective):\n  theme: {}\n  thinking: {}\n  autoRetry: {}\n  compaction: {} (reserve {} / keep {})\n  autocompleteMaxVisible: {}\n  fullscreenCopyOnSelect: {}\n  skillCommands: {}",
-                                sess.get_theme_setting().unwrap_or_else(|| "auto".to_string()),
-                                sess.get_thinking_level().await,
-                                sess.auto_retry_enabled(),
-                                sess.get_compaction_settings().compact_on_threshold,
-                                sess.get_compaction_settings().reserve_tokens,
-                                sess.get_compaction_settings().keep_recent_tokens,
-                                sess.get_autocomplete_max_visible(),
-                                sess.get_fullscreen_copy_on_select(),
-                                sess.get_enable_skill_commands()
                             );
                             let _ = result_tx.send(pi_tui::Msg::NewMessage("system".into(), text));
                         }
@@ -3058,6 +3835,15 @@ fn spawn_agent_bridge_task(
                     v.push(pi_tui::Msg::StreamText(d));
                     v
                 }
+                BE::ThinkingDelta(d) => {
+                    let mut v = Vec::new();
+                    if !assistant_stream_open {
+                        v.push(pi_tui::Msg::NewMessage("assistant".into(), String::new()));
+                        assistant_stream_open = true;
+                    }
+                    v.push(pi_tui::Msg::StreamThinking(d));
+                    v
+                }
                 BE::MessageEnd {
                     text,
                     thinking,
@@ -3270,6 +4056,10 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
         state.model.theme = pi_tui::Theme::light();
     }
     state.model.model_name = initial_model_name;
+    state.model.hide_thinking = session
+        .with_settings(|sm| sm.get_hide_thinking_block())
+        .unwrap_or(false);
+    state.model.auto_compact = session.auto_compaction_enabled();
     // TS `fullscreenCopyOnSelect`（默认 true）：松手即复制选区。
     state
         .model
@@ -3443,6 +4233,7 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
         model_snapshot.clone(),
         completion_sources.clone(),
         Arc::clone(&tool_renders),
+        ui_tx.clone(),
     );
 
     // ── Managed tool prewarm (TS `ensureTool("fd")`/`ensureTool("rg")`,
@@ -3570,6 +4361,7 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
                 &action,
                 Action::Agent(
                     pi_tui::Msg::StreamText(_)
+                        | pi_tui::Msg::StreamThinking(_)
                         | pi_tui::Msg::SetToolOutput(..)
                         | pi_tui::Msg::SetToolDetails(..)
                         | pi_tui::Msg::SetToolTruncation(..)
@@ -5164,19 +5956,18 @@ mod tests {
     }
 
     #[test]
-    fn theme_command_toggles_between_dark_and_light() {
+    fn theme_command_without_args_opens_selector() {
         let mut s = state();
-        // No arg toggles dark -> light.
         let effects = slash_command(&mut s, "/theme");
-        assert_eq!(s.model.theme.name, "light", "toggle: dark -> light");
-        assert_eq!(effects, vec![]);
-        // Toggle again: light -> dark.
-        slash_command(&mut s, "/theme");
-        assert_eq!(s.model.theme.name, "dark", "toggle: light -> dark");
-        // A system notice is pushed so the switch is visible.
-        assert!(
-            s.model.messages.iter().any(|m| m.role == "system"),
-            "theme switch reports a system notice"
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::OpenThemeSelector {
+                current: "dark".to_string(),
+            })]
+        );
+        assert_eq!(
+            s.model.theme.name, "dark",
+            "selector previews, no forced toggle"
         );
     }
 
@@ -5218,6 +6009,385 @@ mod tests {
                 .any(|m| m.role == "system" && m.text.contains("Unknown theme")),
             "unknown theme reports a usage notice"
         );
+    }
+
+    // ============================================================
+    // Interactive selectors + thinking streaming
+    // ============================================================
+
+    fn down() -> crossterm::event::KeyEvent {
+        key(crossterm::event::KeyCode::Down, KM::NONE)
+    }
+    fn up() -> crossterm::event::KeyEvent {
+        key(crossterm::event::KeyCode::Up, KM::NONE)
+    }
+    fn enter() -> crossterm::event::KeyEvent {
+        key(crossterm::event::KeyCode::Enter, KM::NONE)
+    }
+    fn esc() -> crossterm::event::KeyEvent {
+        key(crossterm::event::KeyCode::Esc, KM::NONE)
+    }
+
+    fn model_selector_state() -> SelectorState {
+        SelectorState::model(
+            vec![
+                ModelChoice {
+                    provider: "openai".into(),
+                    id: "gpt-4o".into(),
+                    scoped: false,
+                    current: false,
+                    default: false,
+                },
+                ModelChoice {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet".into(),
+                    scoped: false,
+                    current: true,
+                    default: false,
+                },
+                ModelChoice {
+                    provider: "openai".into(),
+                    id: "gpt-4o-mini".into(),
+                    scoped: false,
+                    current: false,
+                    default: true,
+                },
+            ],
+            None,
+        )
+    }
+
+    /// Ctrl+L opens the model selector (TS `app.model.select`) instead of
+    /// clearing the screen; Ctrl+T toggles thinking visibility; Shift+Tab
+    /// cycles thinking (TS keybindings).
+    #[test]
+    fn ctrl_l_ctrl_t_and_shift_tab_match_ts_bindings() {
+        let mut s = state();
+        let effects = handle_key(
+            &mut s,
+            key(crossterm::event::KeyCode::Char('l'), KM::CONTROL),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::OpenModelSelector(None))]
+        );
+
+        let effects = handle_key(
+            &mut s,
+            key(crossterm::event::KeyCode::Char('t'), KM::CONTROL),
+        );
+        assert!(s.model.hide_thinking, "Ctrl+T hides thinking blocks");
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::SetHideThinkingBlock(true))]
+        );
+        let effects = handle_key(
+            &mut s,
+            key(crossterm::event::KeyCode::Char('t'), KM::CONTROL),
+        );
+        assert!(!s.model.hide_thinking, "second Ctrl+T shows them again");
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::SetHideThinkingBlock(false))]
+        );
+
+        let effects = handle_key(&mut s, key(crossterm::event::KeyCode::BackTab, KM::SHIFT));
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::CycleThinkingLevel)]
+        );
+
+        let effects = handle_key(
+            &mut s,
+            key(
+                crossterm::event::KeyCode::Char('P'),
+                KM::CONTROL | KM::SHIFT,
+            ),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::CycleModel(
+                "previous".into()
+            ))]
+        );
+    }
+
+    /// Model selector: search, Tab scope toggle, Enter selects, Ctrl+S sets
+    /// the default, Esc closes without an effect.
+    #[test]
+    fn model_selector_key_flow_emits_selection_effects() {
+        let mut s = state();
+        open_selector(&mut s, model_selector_state());
+        assert!(matches!(s.model.mode, pi_tui::AppMode::Panel { .. }));
+
+        // Current model is preselected; move down selects the next entry.
+        let first = s
+            .selector
+            .as_ref()
+            .and_then(SelectorState::selected_item)
+            .map(|i| i.value.clone())
+            .expect("selected");
+        assert_eq!(first, "anthropic/claude-sonnet");
+        handle_selector_key(&mut s, down());
+        let second = s
+            .selector
+            .as_ref()
+            .and_then(SelectorState::selected_item)
+            .map(|i| i.value.clone())
+            .expect("selected");
+        let effects = handle_selector_key(&mut s, enter());
+        assert!(s.selector.is_none(), "Enter closes the selector");
+        assert!(matches!(s.model.mode, pi_tui::AppMode::Chat));
+        let (provider, id) = second.split_once('/').expect("provider/id");
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::SetModel(
+                provider.to_string(),
+                id.to_string()
+            ))]
+        );
+
+        // Ctrl+S selects and persists as default.
+        open_selector(&mut s, model_selector_state());
+        handle_selector_key(&mut s, down());
+        let effects = handle_selector_key(
+            &mut s,
+            key(crossterm::event::KeyCode::Char('s'), KM::CONTROL),
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::AgentCommand(AgentCmd::SetDefaultModel(provider, id))]
+                if provider == "openai" && id == "gpt-4o-mini"
+        ));
+
+        // Search filters the list; Esc cancels.
+        open_selector(&mut s, model_selector_state());
+        for c in "mini".chars() {
+            handle_selector_key(&mut s, key(crossterm::event::KeyCode::Char(c), KM::NONE));
+        }
+        assert_eq!(
+            s.selector
+                .as_ref()
+                .and_then(SelectorState::selected_item)
+                .map(|i| i.value.clone())
+                .as_deref(),
+            Some("openai/gpt-4o-mini")
+        );
+        let effects = handle_selector_key(&mut s, esc());
+        assert!(effects.is_empty());
+        assert!(s.selector.is_none());
+        assert!(matches!(s.model.mode, pi_tui::AppMode::Chat));
+    }
+
+    /// Thinking selector: Enter sets session level, Ctrl+S persists default.
+    #[test]
+    fn thinking_selector_key_flow_emits_level_effects() {
+        let mut s = state();
+        let levels = ["off", "low", "medium", "high"]
+            .iter()
+            .map(|l| (*l).to_string())
+            .collect::<Vec<_>>();
+        open_selector(
+            &mut s,
+            SelectorState::thinking("medium", &levels, Some("medium")),
+        );
+        assert_eq!(
+            s.selector
+                .as_ref()
+                .and_then(SelectorState::selected_item)
+                .map(|i| i.value.clone())
+                .as_deref(),
+            Some("medium")
+        );
+        handle_selector_key(&mut s, down());
+        let effects = handle_selector_key(&mut s, enter());
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::SetThinkingLevel(
+                "high".to_string()
+            ))]
+        );
+        open_selector(
+            &mut s,
+            SelectorState::thinking("medium", &levels, Some("medium")),
+        );
+        handle_selector_key(&mut s, up());
+        let effects = handle_selector_key(
+            &mut s,
+            key(crossterm::event::KeyCode::Char('s'), KM::CONTROL),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::SetDefaultThinkingLevel(
+                "low".to_string()
+            ))]
+        );
+    }
+
+    /// Theme selector previews on navigation, restores on Esc, persists on
+    /// Enter.
+    #[test]
+    fn theme_selector_previews_restores_and_persists() {
+        let mut s = state();
+        open_selector(&mut s, SelectorState::theme("dark"));
+        handle_selector_key(&mut s, down());
+        assert_eq!(s.model.theme.name, "light", "navigation previews theme");
+        handle_selector_key(&mut s, esc());
+        assert_eq!(s.model.theme.name, "dark", "Esc restores original theme");
+        assert!(s.selector.is_none());
+
+        open_selector(&mut s, SelectorState::theme("dark"));
+        handle_selector_key(&mut s, down());
+        let effects = handle_selector_key(&mut s, enter());
+        assert_eq!(s.model.theme.name, "light");
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::SetThemeSetting(
+                "light".to_string()
+            ))]
+        );
+    }
+
+    /// Settings selector: Enter / Left / Right cycle the highlighted setting
+    /// and return the persistence effect; the panel label updates immediately.
+    #[test]
+    fn settings_selector_cycles_settings_with_effects() {
+        let mut s = state();
+        open_selector(
+            &mut s,
+            SelectorState::settings(vec![
+                SelectorItem::setting(
+                    "autocompact",
+                    "Auto-compact",
+                    "Automatically compact context",
+                    &["true", "false"],
+                    "true",
+                ),
+                SelectorItem::setting("theme", "Theme", "Color theme", &["dark", "light"], "dark"),
+            ]),
+        );
+        let effects = handle_selector_key(&mut s, enter());
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::UpdateSetting {
+                id: "autocompact".to_string(),
+                value: "false".to_string(),
+            })]
+        );
+        handle_selector_key(&mut s, down());
+        let effects = handle_selector_key(&mut s, key(crossterm::event::KeyCode::Right, KM::NONE));
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::UpdateSetting {
+                id: "theme".to_string(),
+                value: "light".to_string(),
+            })]
+        );
+        let effects = handle_selector_key(&mut s, key(crossterm::event::KeyCode::Left, KM::NONE));
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::UpdateSetting {
+                id: "theme".to_string(),
+                value: "dark".to_string(),
+            })]
+        );
+        assert!(s.selector.is_some(), "settings stays open while changing");
+    }
+
+    /// Session selector: Enter resumes the highlighted session.
+    #[test]
+    fn session_selector_enter_resumes_selected_session() {
+        let mut s = state();
+        open_selector(
+            &mut s,
+            SelectorState::session(vec![SessionChoice {
+                id: "sess-1".into(),
+                name: Some("first".into()),
+                path: "/tmp/s1.jsonl".into(),
+                modified: "2026-01-01 10:00".into(),
+                message_count: 2,
+                first_message: "hello".into(),
+                all_messages_text: "hello world".into(),
+                cwd: "/tmp".into(),
+                current: false,
+            }]),
+        );
+        for c in "world".chars() {
+            handle_selector_key(&mut s, key(crossterm::event::KeyCode::Char(c), KM::NONE));
+        }
+        let effects = handle_selector_key(&mut s, enter());
+        assert_eq!(
+            effects,
+            vec![Effect::AgentCommand(AgentCmd::ResumeList(Some(
+                "sess-1".to_string()
+            )))]
+        );
+        assert!(s.selector.is_none());
+    }
+
+    /// Slash commands route to the selector/open effects and exact-match
+    /// behavior expected by TS.
+    #[test]
+    fn slash_commands_open_interactive_selectors() {
+        let mut s = state();
+        assert_eq!(
+            slash_command(&mut s, "/model"),
+            vec![Effect::AgentCommand(AgentCmd::OpenModelSelector(None))]
+        );
+        assert_eq!(
+            slash_command(&mut s, "/model gpt-4o"),
+            vec![Effect::AgentCommand(AgentCmd::OpenModelSelector(Some(
+                "gpt-4o".to_string()
+            )))]
+        );
+        assert_eq!(
+            slash_command(&mut s, "/thinking"),
+            vec![Effect::AgentCommand(AgentCmd::OpenThinkingSelector(None))]
+        );
+        assert_eq!(
+            slash_command(&mut s, "/thinking high"),
+            vec![Effect::AgentCommand(AgentCmd::OpenThinkingSelector(Some(
+                "high".to_string()
+            )))]
+        );
+        assert_eq!(
+            slash_command(&mut s, "/settings"),
+            vec![Effect::AgentCommand(AgentCmd::OpenSettingsSelector)]
+        );
+        assert_eq!(
+            slash_command(&mut s, "/resume"),
+            vec![Effect::AgentCommand(AgentCmd::OpenSessionSelector)]
+        );
+        assert_eq!(
+            slash_command(&mut s, "/resume abc"),
+            vec![Effect::AgentCommand(AgentCmd::ResumeList(Some(
+                "abc".to_string()
+            )))]
+        );
+    }
+
+    /// Thinking deltas from the bridge become StreamThinking messages and
+    /// land in the assistant row before MessageEnd.
+    #[tokio::test]
+    async fn bridge_forwards_thinking_delta_to_tui() {
+        use crate::modes::agent_bridge::AgentEvent as BE;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut bridge_rx = spawn_agent_bridge_task(rx);
+        tx.send(BE::AssistantMessageStart).unwrap();
+        tx.send(BE::ThinkingDelta("step one".into())).unwrap();
+        tx.send(BE::ThinkingDelta(" and two".into())).unwrap();
+        drop(tx);
+        let mut state = state();
+        let mut saw_stream_thinking = false;
+        while let Some(msg) = bridge_rx.recv().await {
+            if matches!(msg, pi_tui::Msg::StreamThinking(_)) {
+                saw_stream_thinking = true;
+            }
+            let _ = update(&mut state, Action::Agent(msg));
+        }
+        assert!(saw_stream_thinking, "bridge emits StreamThinking");
+        let message = state.model.messages.last().expect("assistant row");
+        assert_eq!(message.thinking, "step one and two");
     }
 
     // ============================================================

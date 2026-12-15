@@ -215,8 +215,11 @@ pi-rs mcp logout <name>      # 删除已存 OAuth 凭据
 
 - `/new` — 开启新会话
 - `/name <name>` — 设置会话名称
-- `/model <provider>/<id>` — 切换模型
-- `/theme [dark|light]` — 切换主题
+- `/model [search]` — 打开模型选择器（精确 `provider/id` 直接切换，或输入筛选）
+- `/thinking [level]` — 打开思考级别选择器 / 直接设置级别
+- `/settings` — 打开交互设置选择器（Enter/←/→ 改值，Esc 关闭）
+- `/resume [id]` — 打开会话选择器（可搜索），或按 id 直接恢复
+- `/theme [dark|light]` — 打开主题选择器，或直接切换主题
 - `/compact [instructions]` — 压缩上下文
 - `/copy` — 复制最后一条回复
 - `/reload` — 重新加载扩展
@@ -240,7 +243,7 @@ frontmatter 中的 `name` / `description` 会被解析（`disable-model-invocati
 表示只允许 `/skill:<name>` 显式调用）。`--skills <PATH>` 使用当前项目目录作为相对路径基准，
 并支持 `~` 展开；`--no-skills` 只关闭默认发现，不影响显式路径。
 
-> 与 TS 原版的差异：`/login` 当前支持 API-key 登录，不支持 OAuth；`/export` 支持基础 HTML 导出，但未复刻主题和自定义工具 renderer；部分 settings、selector 和 TUI 组件仍未完整移植。
+> 与 TS 原版的差异：`/login` 当前支持 API-key 登录，不支持 OAuth；`/export` 支持基础 HTML 导出，但未复刻主题和自定义工具 renderer；设置选择器/会话选择器等为有界子集（如设置项 14 项、自定义主题文件、tree/fork 选择器仍未移植）。
 
 ## 数据与配置
 

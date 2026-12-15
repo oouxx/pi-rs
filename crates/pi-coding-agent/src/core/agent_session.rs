@@ -4159,6 +4159,18 @@ impl AgentSession {
         }
     }
 
+    /// Run a synchronous read/write against the session's settings manager.
+    ///
+    /// Used by the interactive selectors to read current settings and persist
+    /// toggles without exposing the internal mutex.
+    pub fn with_settings<R>(
+        &self,
+        f: impl FnOnce(&mut crate::core::settings_manager::SettingsManager) -> R,
+    ) -> Option<R> {
+        let mut settings = self.settings_manager.lock().ok()?;
+        Some(f(&mut settings))
+    }
+
     /// Whether skills are registered as `/skill:<name>` commands, matching
     /// TS `settingsManager.getEnableSkillCommands()` (default true).
     pub fn get_enable_skill_commands(&self) -> bool {

@@ -920,6 +920,9 @@ pub struct Model {
     pub show_header: bool,
     /// Ctrl+O (app.tools.expand): expands the header and all tool outputs.
     pub tool_output_expanded: bool,
+    /// Ctrl+T (app.thinking.toggle / `hideThinkingBlock`): render thinking
+    /// blocks as the collapsed `Thinking...` label instead of their content.
+    pub hide_thinking: bool,
     /// Last Ctrl+C press time — two presses within 500ms quit (TS
     /// `handleCtrlC`); the first press clears the editor.
     pub last_ctrl_c: Option<std::time::Instant>,
@@ -1019,6 +1022,7 @@ impl Model {
             working_visible: true,
             show_header: true,
             tool_output_expanded: false,
+            hide_thinking: false,
             last_ctrl_c: None,
             cursor_pos: None,
             pending_steering: Vec::new(),
@@ -1541,6 +1545,9 @@ pub enum Msg {
     SetCopyOnSelect(bool),
     NewMessage(String, String),
     StreamText(String),
+    /// Streaming thinking delta for the current assistant row (TS
+    /// `thinking_delta` → AssistantMessageComponent thinking block).
+    StreamThinking(String),
     StreamEnd,
     /// Finalize the streaming assistant message with the provider's final
     /// content, terminal stop reason and error message (TS `message_end` →
@@ -1601,6 +1608,14 @@ pub enum Msg {
     /// Ctrl+O (app.tools.expand): toggle the startup header and tool
     /// output expansion.
     ToggleToolExpansion,
+    /// Session auto-compaction state (TS settings selector "Auto-compact"
+    /// → `session.setAutoCompactionEnabled` + footer ` (auto)`).
+    SetAutoCompact(bool),
+    /// Thinking-block visibility (TS `app.thinking.toggle` /
+    /// `hideThinkingBlock` setting).
+    SetHideThinking(bool),
+    /// Autocomplete dropdown max visible rows (TS "Autocomplete max items").
+    SetCompletionMaxVisible(usize),
     /// `ui.setWidget(key, lines?, {placement})` — `lines: None` removes the
     /// widget (TS `setWidget(key, undefined)`).
     SetWidget {
@@ -1730,6 +1745,12 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Cmd> {
             if let Some(m) = model.messages.last_mut() {
                 m.text.push_str(&delta);
                 m.md.append_text(&delta);
+            }
+            vec![]
+        }
+        Msg::StreamThinking(delta) => {
+            if let Some(m) = model.messages.last_mut() {
+                m.append_thinking(&delta);
             }
             vec![]
         }
@@ -1994,6 +2015,18 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Cmd> {
         }
         Msg::SetWorkingVisible(visible) => {
             model.working_visible = visible;
+            vec![]
+        }
+        Msg::SetAutoCompact(enabled) => {
+            model.auto_compact = enabled;
+            vec![]
+        }
+        Msg::SetHideThinking(hidden) => {
+            model.hide_thinking = hidden;
+            vec![]
+        }
+        Msg::SetCompletionMaxVisible(max) => {
+            model.completer.set_max_visible(max);
             vec![]
         }
         Msg::SetTheme(theme) => {
@@ -3080,7 +3113,13 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
             "assistant"
         };
         let thinking_lines = if role == "assistant" && !msg.thinking.is_empty() {
-            msg.thinking_md.render_shared(wrap_w)
+            if model.hide_thinking {
+                // TS `AssistantMessageComponent.setHideThinkingBlock`:
+                // collapsed blocks render the italic thinkingText label.
+                Arc::new(vec![Line::from("Thinking...")])
+            } else {
+                msg.thinking_md.render_shared(wrap_w)
+            }
         } else {
             Arc::new(Vec::new())
         };
@@ -5790,9 +5829,9 @@ fn render_panel(panel: &PanelState, model: &mut Model, frame: &mut Frame, rect: 
     let inner = rect.inner(ratatui::layout::Margin::new(1, 1));
     frame.render_widget(Paragraph::new(lines), inner);
     if let (Some(input), Some(line_index)) = (&panel.input, input_line) {
-        let x = inner
-            .x
-            .saturating_add(2 + input.value.chars().count() as u16);
+        let x = inner.x.saturating_add(
+            input.label.chars().count() as u16 + 3 + input.value.chars().count() as u16,
+        );
         let y = inner.y.saturating_add(line_index as u16);
         model.cursor_pos = Some((x, y));
         frame.set_cursor_position((x, y));
@@ -6076,6 +6115,72 @@ mod tests {
     /// Streaming deltas must be fed into the per-message markdown renderer,
     /// so a reply split into `NewMessage` + `StreamText` deltas still renders
     /// as one parsed markdown document.
+    /// Streaming thinking deltas accumulate in the assistant row's thinking
+    /// renderer (TS `thinking_delta` → AssistantMessageComponent), and a
+    /// terminal MessageEnd with empty thinking must not erase streamed text.
+    #[test]
+    fn streaming_thinking_deltas_render_and_survive_empty_message_end() {
+        let mut model = Model::new(100, 30);
+        model.show_header = false;
+        update(
+            &mut model,
+            Msg::NewMessage("assistant".into(), String::new()),
+        );
+        update(&mut model, Msg::StreamThinking("Let me ".into()));
+        update(&mut model, Msg::StreamThinking("think **hard**".into()));
+        assert_eq!(model.messages[0].thinking, "Let me think **hard**");
+        let screen = render_text(&mut model, 100, 30);
+        assert!(
+            screen.contains("Let me think hard"),
+            "thinking streamed: {screen:?}"
+        );
+
+        update(
+            &mut model,
+            Msg::MessageEnd {
+                text: "answer".into(),
+                thinking: String::new(),
+                stop_reason: None,
+                error_message: None,
+            },
+        );
+        assert_eq!(
+            model.messages[0].thinking, "Let me think **hard**",
+            "empty terminal thinking keeps the streamed content"
+        );
+    }
+
+    /// Ctrl+T (`app.thinking.toggle` / `hideThinkingBlock`): hidden blocks
+    /// render the collapsed `Thinking...` label instead of their content.
+    #[test]
+    fn hidden_thinking_renders_collapsed_label_and_restores() {
+        let mut model = Model::new(100, 30);
+        model.show_header = false;
+        update(
+            &mut model,
+            Msg::NewMessage("assistant".into(), "answer".into()),
+        );
+        update(&mut model, Msg::StreamThinking("private reasoning".into()));
+
+        let visible = render_text(&mut model, 100, 30);
+        assert!(visible.contains("private reasoning"), "{visible:?}");
+
+        update(&mut model, Msg::SetHideThinking(true));
+        let hidden = render_text(&mut model, 100, 30);
+        assert!(
+            hidden.contains("Thinking..."),
+            "collapsed label: {hidden:?}"
+        );
+        assert!(
+            !hidden.contains("private reasoning"),
+            "hidden thinking content must not render: {hidden:?}"
+        );
+
+        update(&mut model, Msg::SetHideThinking(false));
+        let restored = render_text(&mut model, 100, 30);
+        assert!(restored.contains("private reasoning"), "{restored:?}");
+    }
+
     #[test]
     fn streaming_deltas_feed_the_markdown_pipeline() {
         let mut model = Model::new(120, 80);

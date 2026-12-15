@@ -378,6 +378,20 @@ behind the `js-runtime` feature and have no TS counterpart as Rust APIs
 | `/login` 可用 provider 列表 | `getLoginProviderOptions` 遍历已注册 provider（含模型目录暂空的动态 provider） | `login_providers_for`：内建 provider 显示名全集 ∪ 注册表 provider（模型目录为空的 `opencode-go` 等也在列） | 是 | 修复见 PORTING_MISTAKES.md |
 | `/model` 参数补全数据源 | `getArgumentCompletions` 每次调用读 `scopedModels` 或 `getAvailableSnapshot()`（实时） | `model_argument_completions` 每次请求读共享实时快照；scoped 非空时优先 | 是 | 修复见 PORTING_MISTAKES.md |
 
+## 交互选择器（TUI，`modes/interactive/selectors.rs`）
+
+对齐基准：`packages/coding-agent/src/modes/interactive/components/{model-selector,thinking-selector,theme-selector,settings-selector,session-selector}.ts`。
+所有选择器渲染在编辑器 dock（`AppMode::Panel`），支持 `↑/↓` 循环选择、`Esc`/`Ctrl+C` 取消、可搜索项按字符实时 fuzzy 过滤 + Backspace 删除。
+
+| 行为场景 | TS 版本行为 | Rust 版本行为 | 是否一致 | 差异原因（如有） |
+| -------- | ----------- | ------------- | -------- | ---------------- |
+| 模型选择器 | `Ctrl+L` / `/model` 无参打开；`/model <term>` 精确命中直接切换，否则预填搜索打开选择器；当前模型 ✓ 置顶、默认模型次之；Tab 切 all/scoped；Enter 切换；Ctrl+S 设为默认并切换 | `OpenModelSelector(term)`：精确匹配 `provider/id` 或 id 直接 A 切换，否则打开可搜索列表（当前/默认标记、Tab 范围、Enter `SetModel`、Ctrl+S `SetDefaultModel`）；列表来自可用模型快照 + scoped 模型 | 是 | 模型目录为本地缓存快照，无 TS 后台远程目录刷新（DEVIATIONS #39） |
+| 思考级别选择器 | `/thinking` 无参打开；列出模型支持的 levels、当前 ✓、描述与 default 标记；Ctrl+S 设为默认；`/thinking <level>` 精确校验后设置，未知报错列出可用级别 | `OpenThinkingSelector(term)`：无参打开可搜索选择器；有参按可用级别校验并设置或输出同款错误；Shift+Tab 已绑定 CycleThinkingLevel，Ctrl+S 设为默认 | 是 | |
+| 主题选择器 | `/theme` 打开选择器（内置 dark/light，自动模式可另配）；移动选中项实时预览、Esc 还原、Enter 持久化；`/theme <name>` 直接切换 | 无参打开选择器（dark/light）：↑↓ 预览 `Msg::SetTheme`、Esc 还原原主题、Enter 持久化 `SetThemeSetting`；带参前缀匹配切换并持久化 | 是（内置 dark/light） | 自定义主题 JSON / 自动明暗主题子菜单未移植（DEVIATIONS #39） |
+| 设置选择器 | `/settings` 打开可搜索设置列表；Enter/←/→ 改值并立即持久化；覆盖 ~35 项（auto-compact、图片、steering/follow-up、transport、cache warming、theme、hide thinking、per-model thinking、warnings、tuiMode、fullscreen 等） | 打开可搜索列表，Enter/←/→ 循环并持久化；实现 14 项核心设置：auto-compact、steering/follow-up mode、transport、cache warming、theme、hide thinking、default thinking level、fullscreen copy on select、autocomplete max items、skill commands、quiet startup、default project trust、cache miss notices | 部分一致 | 其余设置项为组件级子集保留（DEVIATIONS #39） |
+| 会话选择器 | `/resume` 打开可搜索会话列表（含命名过滤、重命名、删除、路径显示等） | `/resume` 无参打开可搜索会话列表（按 id/名称/首条消息/全部消息文本/路径/cwd fuzzy 过滤），Enter 走原 `ResumeList` 切换并清屏；`/resume <id>` 保留快捷路径 | 部分一致 | 重命名/删除/命名过滤/路径切换未做（DEVIATIONS #39） |
+| thinking 流式输出 | `message_update` 的 `thinking_delta` 实时更新 thinking 块 | `AgentEvent::ThinkingDelta` → bridge `Msg::StreamThinking` → `append_thinking`；`MessageEnd` 终态快照覆盖且空 thinking 不擦除已流式内容 | 是 | 修 see PORTING_MISTAKES #256 |
+
 ## `/reload`（资源重发现）
 
 | 行为场景 | TS 版本行为 | Rust 版本行为 | 是否一致 |
@@ -549,4 +563,4 @@ CLI/RPC/interactive 都直接用 `AgentSession`（不走 runtime），因此这�
 | `ls` abort / 错误路径 | abort reject `Operation aborted`；路径错误使用绝对路径；I/O 错误传播 | 同左 | 是（2026-11-10） | 修复见 `PORTING_MISTAKES.md` #251 |
 | `grep` context 非 UTF-8 | `readFile(..., "utf-8")` lossy 解码（U+FFFD） | `fs::read` + `from_utf8_lossy` | 是（2026-11-10） | #250 |
 | prompt template 60 字符描述 | UTF-16 `slice(0,60)` / `.length` | `truncate_utf16` / `utf16_len` | 是（2026-11-10） | #252 |
-| slash 命令 | `/settings` 面板、`/resume` 选择器、`/import`、`/debug`、`/session` | `/settings` 打印设置摘要；`/resume` 列出并按 id 切换；`/import` 加载 JSONL；`/debug`/`/session` 输出实际信息；面板替换为文本输出 | 是（文本实现，2026-11-10） | `/changelog`/`/hotkeys`/`/bug` 按用户要求删除；TUI 组件级简化见 DEVIATIONS #27/#37 |
+| slash 命令 | `/settings` 面板、`/resume` 选择器、`/import`、`/debug`、`/session` | `/settings` 打开交互设置选择器、`/resume` 打开会话选择器；`/import` 加载 JSONL；`/debug`/`/session` 输出实际信息 | 是（选择器子集见 DEVIATIONS #39） | `/changelog`/`/hotkeys`/`/bug` 按用户要求删除；TUI 组件级简化见 DEVIATIONS |

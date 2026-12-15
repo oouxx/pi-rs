@@ -16,6 +16,9 @@ use crate::core::agent_session::{AgentSession, AgentSessionEvent};
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     TextDelta(String),
+    /// Streaming thinking delta (TS `thinking_delta` → assistant thinking
+    /// block). Forwarded live instead of waiting for `message_end`.
+    ThinkingDelta(String),
     /// 用户消息进入 transcript（TS `message_start` role==user →
     /// `addMessageToChat`）：排队中的 steering/follow-up 被消费、或新
     /// prompt 启动时发出。TUI 不在提交时自己画用户气泡（对齐 TS：排队
@@ -324,6 +327,12 @@ pub async fn subscribe_agent(session: &mut AgentSession, tx: mpsc::UnboundedSend
                     ..
                 } => {
                     let _ = tx.send(AgentEvent::TextDelta(delta.clone()));
+                }
+                CoreAgentEvent::MessageUpdate {
+                    assistant_message_event: AssistantMessageEvent::ThinkingDelta { delta, .. },
+                    ..
+                } => {
+                    let _ = tx.send(AgentEvent::ThinkingDelta(delta.clone()));
                 }
                 CoreAgentEvent::MessageEnd {
                     message:

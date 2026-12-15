@@ -45,6 +45,9 @@
 | 行为场景 | TS 版本行为 | Rust 版本行为 | 是否一致 | 差异原因（如有） |
 | -------- | ----------- | ------------- | -------- | ---------------- |
 | Ctrl+O | `app.tools.expand`：展开 header + 全部工具输出 | `Msg::ToggleToolExpansion`：切换 header 展开态 + 工具块强制 Expanded | 是 | |
+| Ctrl+T | `app.thinking.toggle`：隐藏/显示 thinking 块并持久化 | 切换 `Model.hide_thinking` + `Msg::SetHideThinking` + `AgentCmd::SetHideThinkingBlock`（system 提示 hidden/visible） | 是 | |
+| Ctrl+L | `app.model.select`：打开模型选择器 | 打开可搜索模型选择器（`AgentCmd::OpenModelSelector`），不再清屏 | 是 | |
+| Shift+Tab / Ctrl+Shift+P / Ctrl+S | 循环 thinking / 反向循环模型 / 保存 thinking 为默认 | `BackTab` → CycleThinkingLevel；`Ctrl+Shift+P` → CycleModel("previous")；Chat 内 `Ctrl+S` → SetDefaultThinkingLevel | 是 | |
 | Ctrl+C | `app.clear` → `handleCtrlC`：500ms 内连按两次 shutdown，否则清空编辑器（setText 同时 cancelAutocomplete） | 同款（仅 Chat 模式）：第一次清空 + 关补全弹窗，500ms 内第二次返回 `Cmd::Quit`；对话框/选择器聚焦时不拦截 | 是 | |
 | Ctrl+D | 空编辑器时 `app.exit` → shutdown（CustomEditor 非空时交给编辑器 deleteCharForward，默认绑定 ctrl+d） | app 级拦截已**彻底移除**：不退出，恒为编辑器 readline `delete-char-forward`（空输入 no-op）；仅 Chat 模式生效 | 是（有意偏差，见 DEVIATIONS.md） | 用户要求移除 app 级 Ctrl+D 拦截 |
 | 编辑器光标键位 | `tui.editor.cursorLeft` = `left`/`ctrl+b`；`cursorRight` = `right`/`ctrl+f`；`cursorWordLeft` = `alt+left`/`ctrl+left`/`alt+b`；`cursorWordRight` = `alt+right`/`ctrl+right`/`alt+f`（`packages/tui/src/keybindings.ts`）；bash 中止 = `Esc`（`session.abortBash()`），无应用级 Ctrl+B 绑定 | `classify_key_event`（vendored kernel）同款映射；interactive 层不再拦截 `Ctrl+B`（曾误映射为 `AbortBash`） | 是 | 回归修复见 PORTING_MISTAKES（interactive.rs `Ctrl+B`） |
@@ -74,7 +77,8 @@
 | 行为场景 | TS 版本行为 | Rust 版本行为 | 是否一致 | 差异原因（如有） |
 | -------- | ----------- | ------------- | -------- | ---------------- |
 | 工具 args | `ToolExecutionComponent(args)` 渲染 `JSON.stringify(args, null, 2)` | `AgentEvent::ToolStart(call_id, name, args_json)` → `Msg::ToolStart` | 是 | |
-| thinking 流 | `thinking_delta` 事件 → thinking 块 | `MessageEnd { thinking, ... }` 携带完整 thinking（非逐 delta） | 是 | 渲染结果一致；流式 thinking 逐 delta 未接线（agent 事件桥只转发 text delta） |
+| thinking 流 | `thinking_delta` 事件 → thinking 块逐 delta 渲染 | `ThinkingDelta` 事件桥 → `Msg::StreamThinking` → `Message::append_thinking`（与正文共用增量 markdown 管线）；`MessageEnd` 最终快照覆盖，空终态不擦除已流式内容 | 是 | 补回归测试 `streaming_thinking_deltas_render_and_survive_empty_message_end` |
+| thinking 折叠显示 | `hideThinkingBlock` / Ctrl+T `app.thinking.toggle`：隐藏时显示斜体 thinkingText `Thinking...` 标签；设置持久化 | `Model.hide_thinking` + `Msg::SetHideThinking`：隐藏时不渲染 thinking 内容，改渲染单行 `Thinking...`（沿用 thinkingText 斜体）；Ctrl+T 切换并写 settings | 是 | |
 | 终止原因 | `Done`/`Error` 事件携带 `stopReason`/`errorMessage` | `MessageEnd` 携带 `stop_reason`/`error_message` | 是 | |
 | footer 数据 | `FooterComponent` 从 session entries 累计 usage totals + `getContextUsage()` | `usage_totals_from_entries()` + `refresh_status()`（1s 节流，run 间查询） | 是 | 刷新节流 1s（TS 每次 message_end 更新） |
 
@@ -104,8 +108,8 @@
 | 代码块语法色 | highlight.js + `buildCliHighlightTheme()`（`syntax*` token） | syntect + `syntect_theme()`（同一组 `syntax*` token，TextMate scope 近似映射） | 是（有意偏差，见 DEVIATIONS.md） | highlight.js 类别 vs syntect scope 分类体系不同 |
 | thinking 分级边框色 | `getThinkingBorderColor(level)` → `thinkingOff…thinkingMax` | `Theme::thinking_level_color(level)` 同映射（未知 → off） | 是 | |
 | 终端亮/暗检测 | TS `getThemeForRgbColor`（luminance ≥ 0.5）+ `detectTerminalBackgroundFromEnv` | `detect.rs` 同阈值 + 同 COLORFGBG 解析 | 是 | 注意这是基线版本语义；TS 后续版本改为 WCAG/`terminalAppearance`，超出当前基准 |
-| 自定义主题加载 / 主题列表 / 热重载 | `loadThemeFromPath` / `getAvailableThemes` / `startThemeWatcher` | 无（`get_custom_themes_dir()` 已定义但未接线，无 `dark.json`/`light.json` 文件） | 否 | 主题加载/选择器未移植（见 DEVIATIONS.md） |
-| `/theme` 命令 | 打开设置选择器，可切任意主题 + `onThemeChange`/`onThemePreview` | `/theme [dark\|light]` 前缀匹配切换 / 无参 toggle | 否 | 选择器未移植（见 DEVIATIONS.md） |
+| 自定义主题加载 / 主题列表 / 热重载 | `loadThemeFromPath` / `getAvailableThemes` / `startThemeWatcher` | 内置主题列表（dark/light）+ 交互选择器已实现；自定义主题 JSON 加载与热重载仍未做（`get_custom_themes_dir()` 已定义但未接线） | 否 | 自定义主题文件加载未移植（见 DEVIATIONS.md） |
+| `/theme` 命令 | 打开主题选择器，可预览/切换并持久化 | 无参打开 `ThemeSelector`（dark/light，↑↓ 实时预览、Esc 还原、Enter 持久化）；带参按前缀切换并持久化 | 是（内置主题） | 自定义主题仍缺（见 DEVIATIONS.md） |
 
 ## 补全 / 输入（2026-11-10）
 

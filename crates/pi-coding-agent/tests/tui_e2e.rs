@@ -1590,9 +1590,9 @@ fn tui_tool_output_streams_and_same_name_tools_stay_independent() {
 }
 
 /// Slash commands: the `/` menu appears (regression: the completer was
-/// never populated), Enter picks the highlighted command, malformed `/model`
-/// shows usage instead of silently dropping the input, a bogus provider
-/// surfaces the auth failure, and `/new` starts a fresh session.
+/// never populated), Enter picks the highlighted command, `/model` opens the
+/// interactive model selector (exact matches switch directly), and `/new`
+/// starts a fresh session.
 #[test]
 fn tui_slash_command_menu_and_feedback() {
     let mut tui = Tui::spawn(false);
@@ -1617,18 +1617,22 @@ fn tui_slash_command_menu_and_feedback() {
         tui.rendered()
     );
 
-    // Malformed /model: usage feedback instead of a silent no-op.
+    // Bare /model opens the interactive model selector (TS handleModelCommand).
     tui.write(b"/model\r");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
+    let mut screen = TermScreen::new(WIDTH, HEIGHT, false);
+    pump(&mut tui, &mut screen);
+    let snap = screen.snapshot();
     assert!(
-        tui.wait_for("Usage: /model", TIMEOUT),
-        "usage message rendered; got: {:?}",
-        tui.rendered()
+        snap.iter().any(|row| row.contains("Select Model")),
+        "bare /model opens model selector: {snap:?}"
     );
+    tui.write(b"\x1b");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
 
-    // Valid model: the switch succeeds and the outcome surfaces with
-    // feedback (previously the result was silently dropped and the footer
-    // stayed stale). The diff painter only emits the changed cells, so
-    // assert on the repainted tail.
+    // Valid model: an exact match switches directly and reports the result.
     tui.write(b"/model mock/mock-model\r");
     assert!(
         tui.wait_for("Switched to mock/mock-model", TIMEOUT),
@@ -1636,16 +1640,22 @@ fn tui_slash_command_menu_and_feedback() {
         tui.rendered()
     );
 
-    // Unknown model: the registry has no `bogus/whatever`, so the switch
-    // is rejected with feedback (matching TS `findExactModelMatch` which
-    // opens a selector when the model is not found) instead of silently
-    // constructing a broken model.
+    // Unknown model: no exact match → selector opens prefilled with the
+    // search term (TS `showModelSelector(searchTerm)`), not a broken switch.
     tui.write(b"/model bogus/whatever\r");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
+    let mut screen = TermScreen::new(WIDTH, HEIGHT, false);
+    pump(&mut tui, &mut screen);
+    let snap = screen.snapshot();
     assert!(
-        tui.wait_for("Model not found: bogus/whatever", TIMEOUT),
-        "unknown model feedback rendered; got: {:?}",
-        tui.rendered()
+        snap.iter().any(|row| row.contains("Select Model"))
+            && snap.iter().any(|row| row.contains("bogus/whatever")),
+        "unknown model opens selector prefilled: {snap:?}"
     );
+    tui.write(b"\x1b");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
 
     // /new starts a fresh session (transcript cleared, placeholder back).
     // The system message reuses a previously painted row, so ratatui's
@@ -2535,4 +2545,98 @@ fn tui_scroll_after_resize_restores_exact_screen() {
     tui.quit();
     let code = tui.wait_exit(TIMEOUT);
     assert_eq!(code, Some(0), "clean exit code 0");
+}
+
+/// Interactive selectors (TS ModelSelector / SettingsSelector / ThemeSelector
+/// / ThinkingSelector): open from slash commands / Ctrl+L, render their panel
+/// and close with Esc without corrupting the input mode.
+#[test]
+fn tui_interactive_selectors_open_and_cancel() {
+    fn wait_screen_contains(
+        tui: &mut Tui,
+        screen: &mut TermScreen,
+        needle: &str,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            tui.wait_settled(Duration::from_millis(120));
+            pump(tui, screen);
+            if screen.snapshot().iter().any(|row| row.contains(needle)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        false
+    }
+
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let agent_dir_str = agent_dir.path().to_str().expect("utf8").to_string();
+    let mut tui = Tui::spawn_inner_env(
+        false,
+        None,
+        &[
+            ("PI_OFFLINE", "1"),
+            ("PATH", "/usr/bin:/bin"),
+            ("PI_CODING_AGENT_DIR", &agent_dir_str),
+        ],
+    );
+    assert!(tui.wait_for("mock-model", TIMEOUT), "footer rendered");
+    let mut screen = TermScreen::new(WIDTH, HEIGHT, false);
+
+    // /settings → panel with supported settings; Esc closes.
+    tui.write(b"/settings\r");
+    assert!(
+        wait_screen_contains(&mut tui, &mut screen, "Auto-compact", TIMEOUT),
+        "settings selector opened"
+    );
+    tui.write(b"\x1b");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
+    pump(&mut tui, &mut screen);
+    assert!(
+        !screen
+            .snapshot()
+            .iter()
+            .any(|row| row.contains("Auto-compact")),
+        "Esc closes the settings selector: {:?}",
+        screen.snapshot()
+    );
+
+    // Ctrl+L → model selector (TS app.model.select).
+    tui.write(&[0x0c]);
+    assert!(
+        wait_screen_contains(&mut tui, &mut screen, "Select Model", TIMEOUT),
+        "model selector opened"
+    );
+    tui.write(b"\x1b");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
+
+    // /theme → theme selector.
+    tui.write(b"/theme\r");
+    assert!(
+        wait_screen_contains(&mut tui, &mut screen, "Enter to select", TIMEOUT),
+        "theme selector opened"
+    );
+    tui.write(b"\x1b");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
+
+    // /thinking → thinking selector.
+    tui.write(b"/thinking\r");
+    assert!(
+        wait_screen_contains(&mut tui, &mut screen, "Thinking Level", TIMEOUT),
+        "thinking selector opened"
+    );
+    tui.write(b"\x1b");
+    std::thread::sleep(Duration::from_millis(250));
+    tui.wait_settled(TIMEOUT);
+
+    tui.quit();
+    assert_eq!(
+        tui.wait_exit(TIMEOUT),
+        Some(0),
+        "clean exit after selectors"
+    );
 }

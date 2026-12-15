@@ -81,8 +81,13 @@
   （TS 侧 fuzzy 同步、debounce 0，行为等价；同步消除 Enter 竞态）；`@`/参数
   结果异步回填 + `request_seq` 丢弃过期 + `has_fresh_results`（Enter/Tab 只
   应用与当前输入一致的结果）。详见 PORTING_MISTAKES.md #121/#122。
-- 仍不在范围内的：原版全部组件/选择器（session/model/theme/settings
-  selector 等 17k 行 TS）尚未移植，属“后续任务”，不算差异。
+- **2026-11-15 交互选择器补齐**：`interactive/selectors.rs` 实现 Model / Thinking /
+  Theme / Settings / Session 选择器（面板渲染复用 `AppMode::Panel`），并接通
+  Ctrl+L（模型选择器，替换原清屏）、Ctrl+T（thinking 折叠 + 持久化）、
+  Shift+Tab（循环思考级别）、Ctrl+Shift+P（反向循环模型）、thinking delta 流式
+  输出。选择器为有界子集（Settings 14 项、Session 无重命名/删除、内置主题仅
+  dark/light、模型选择器无后台目录刷新），详见 `crates/pi-coding-agent/DEVIATIONS.md #39`。
+  tree/fork 选择器仍不在范围内（#20）。
 - 已登记的简化：~~消息 wrap 是 `word_wrap_line_with_joiners` 的简化版~~
   **2026-08-23 第二轮已升级**：wrap 现为 grok 原版 joiner 实现（vendored
   `pi-tui/src/render/wrap.rs`，含表格行保护/blockquote 续行前缀/单调游标
@@ -103,9 +108,9 @@
   highlight.js 类别映射到 `syntax*` token），Rust 走 vendored grok 管线的
   syntect，`syntect_theme()` 用 TextMate scope 名近似同一套 `syntax*`
   token——两者分类体系不同，个别 scope 的归类可能与 highlight.js 不完全
-  一致（但配色都来自同一组 `syntax*` token）。未移植的主题能力（自定义
-  主题 JSON 加载、主题列表/选择器、文件热重载、HTML 导出主题色）属
-  “选择器/导出未移植”的已登记范围。
+  一致（但配色都来自同一组 `syntax*` token）。内置主题列表/交互主题选择器
+  已补齐（2026-11-15，dark/light）；**仍未移植**：自定义主题 JSON 加载、
+  文件热重载、自动明暗主题子菜单、HTML 导出主题色（见 DEVIATIONS 其它条目）。
 - 一旦后续对齐检查覆盖 TUI 组件，需要单独走阶段一到阶段三；本条记录
   届时更新或移除，不要留着过期的“已确认保留”误导后续判断。
 | `reload()` / `_buildRuntime()` | TS `reload()` 调用 `_buildRuntime()` 重建整个 ExtensionRunner（重新从磁盘加载扩展文件、重建工具注册表、重新绑定所有回调） | Rust `reload()` 只调用 `settings_manager.reload()`，不重建 ExtensionRegistry | Rust 扩展通过 `Arc<ExtensionRegistry>` 在构造时一次性注册，运行时不支持热重载。TS 扩展是文件驱动的动态加载（`.ts`/`.js` 文件 → ResourceLoader → ExtensionRunner），Rust 扩展是程序化注册的静态引用（`registry.register()` → `Arc<ExtensionRegistry>`），没有"运行时重建"的概念 | 已确认保留 |

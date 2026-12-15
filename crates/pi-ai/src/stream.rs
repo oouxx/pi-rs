@@ -70,6 +70,42 @@ pub fn stream(
     (provider.stream)(model, context, options.as_ref())
 }
 
+/// Owned-context variant of [`stream`] used by the agent loop. Built-in
+/// providers consume the context without cloning the transcript; unknown or
+/// custom APIs fall back to the reference-taking registry path.
+#[must_use]
+pub fn stream_owned(
+    model: Model,
+    context: Context,
+    options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
+    let options = options.map(|mut opts| {
+        if opts
+            .api_key
+            .as_deref()
+            .is_some_and(|key| key.trim().is_empty())
+        {
+            opts.api_key = None;
+        }
+        opts
+    });
+    match model.api.as_str() {
+        "openai-completions" => {
+            crate::providers::openai::stream_openai_owned(model, context, options)
+        }
+        "anthropic-messages" => {
+            crate::providers::anthropic::stream_anthropic_owned(model, context, options)
+        }
+        "openai-responses" => crate::providers::openai_responses::stream_openai_responses_owned(
+            model, context, options,
+        ),
+        "pi-messages" => {
+            crate::providers::pi_messages::stream_pi_messages_owned(model, context, options)
+        }
+        _ => stream(&model, &context, options),
+    }
+}
+
 /// Complete a request and return the final `AssistantMessage`.
 pub async fn complete(
     model: &Model,

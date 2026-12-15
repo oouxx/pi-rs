@@ -182,9 +182,9 @@ impl RuntimeToolManager {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone()
                         .ok_or_else(|| "tool_search is not ready".to_string())?;
-                    let state = agent.state().await;
-                    let active: HashSet<String> =
-                        state.tools.iter().map(|tool| tool.name.clone()).collect();
+                    let active: HashSet<String> = agent
+                        .with_state(|s| s.tools.iter().map(|tool| tool.name.clone()).collect())
+                        .await;
                     let matches = manager.search(&query, &active, limit);
                     let additions: Vec<Arc<DynTool>> =
                         matches.iter().map(|(_, tool)| Arc::clone(tool)).collect();

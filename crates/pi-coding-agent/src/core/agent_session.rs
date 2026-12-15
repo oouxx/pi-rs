@@ -875,8 +875,9 @@ fn install_ext_agent_state_getters(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|agent| agent.try_state())
-            .map(|state| format!("{}/{}", state.model.provider, state.model.id))
+            .and_then(|agent| {
+                agent.try_with_state(|state| format!("{}/{}", state.model.provider, state.model.id))
+            })
             .unwrap_or_else(|| fallback_model.clone())
     });
 
@@ -887,8 +888,7 @@ fn install_ext_agent_state_getters(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|agent| agent.try_state())
-            .map(|state| state.thinking_level.clone())
+            .and_then(|agent| agent.try_with_state(|state| state.thinking_level.clone()))
             .unwrap_or_else(|| fallback_level.clone())
     });
 }
@@ -1211,13 +1211,15 @@ impl AgentSession {
                         .clone();
                     match agent {
                         Some(agent) => {
-                            let state = agent.state().await;
+                            let (model, thinking_level) = agent
+                                .with_state(|s| (s.model.clone(), s.thinking_level.clone()))
+                                .await;
                             tools::bash::BashSessionEnv {
                                 session_id: Some(session_id),
                                 session_file,
-                                provider: Some(state.model.provider.clone()),
-                                model: Some(state.model.id.clone()),
-                                thinking_level: Some(state.thinking_level.clone()),
+                                provider: Some(model.provider),
+                                model: Some(model.id),
+                                thinking_level: Some(thinking_level),
                             }
                         }
                         None => tools::bash::BashSessionEnv {
@@ -1243,7 +1245,7 @@ impl AgentSession {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
                     match agent {
-                        Some(agent) => Some(agent.state().await.model),
+                        Some(agent) => Some(agent.model().await),
                         None => None,
                     }
                 })
@@ -1527,9 +1529,9 @@ impl AgentSession {
                             .await
                             .clone()
                             .ok_or_else(|| "tool_search is not ready".to_string())?;
-                        let state = agent.state().await;
-                        let active: std::collections::HashSet<String> =
-                            state.tools.iter().map(|tool| tool.name.clone()).collect();
+                        let active: std::collections::HashSet<String> = agent
+                            .with_state(|s| s.tools.iter().map(|tool| tool.name.clone()).collect())
+                            .await;
                         let matches = runtime_tools.search(&query, &active, limit);
                         let additions: Vec<Arc<pi_agent_core::types::DynTool>> =
                             matches.iter().map(|(_, tool)| Arc::clone(tool)).collect();
@@ -1788,26 +1790,27 @@ impl AgentSession {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .clone();
                                 if let Some(agent) = agent {
-                                    let state = agent.state().await;
-                                    let request_messages = state.messages.clone();
+                                    let request_messages = agent.messages().await;
                                     let request_model = model.clone();
                                     let is_current = {
                                         let agent = Arc::clone(&agent);
                                         let request_messages = request_messages.clone();
                                         let request_model = request_model.clone();
                                         Arc::new(move || {
-                                            let Some(current) = agent.try_state() else {
-                                                // A writer is mid-update: treat the run as
-                                                // still current; the next refresh re-checks.
-                                                return true;
-                                            };
-                                            current.model.provider == request_model.provider
-                                                && current.model.id == request_model.id
-                                                && request_messages.len() <= current.messages.len()
-                                                && request_messages
-                                                    .iter()
-                                                    .zip(current.messages.iter())
-                                                    .all(|(a, b)| a == b)
+                                            // A writer is mid-update: treat the run as
+                                            // still current; the next refresh re-checks.
+                                            agent
+                                                .try_with_state(|current| {
+                                                    current.model.provider == request_model.provider
+                                                        && current.model.id == request_model.id
+                                                        && request_messages.len()
+                                                            <= current.messages.len()
+                                                        && request_messages
+                                                            .iter()
+                                                            .zip(current.messages.iter())
+                                                            .all(|(a, b)| a == b)
+                                                })
+                                                .unwrap_or(true)
                                         })
                                     };
                                     let options = {
@@ -1924,7 +1927,7 @@ impl AgentSession {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
                         match agent {
-                            Some(agent) => Some(agent.state().await.model),
+                            Some(agent) => Some(agent.model().await),
                             None => None,
                         }
                     };
@@ -2141,17 +2144,21 @@ impl AgentSession {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone()?;
-                        let state = agent.state().await;
-                        Some(pi_agent_core::types::AgentLoopTurnUpdate {
-                            context: Some(pi_agent_core::types::AgentContext {
-                                system_prompt: state.system_prompt,
-                                messages: turn.context.messages,
-                                tools: Some(state.tools),
-                            }),
-                            messages: None,
-                            model: Some(state.model),
-                            thinking_level: Some(state.thinking_level),
-                        })
+                        let messages = turn.context.messages;
+                        Some(
+                            agent
+                                .with_state(move |s| pi_agent_core::types::AgentLoopTurnUpdate {
+                                    context: Some(pi_agent_core::types::AgentContext {
+                                        system_prompt: s.system_prompt.clone(),
+                                        messages,
+                                        tools: Some(s.tools.clone()),
+                                    }),
+                                    messages: None,
+                                    model: Some(s.model.clone()),
+                                    thinking_level: Some(s.thinking_level.clone()),
+                                })
+                                .await,
+                        )
                     })
                 }))
             },
@@ -3143,163 +3150,171 @@ impl AgentSession {
                 // ── 2. Emit to extensions via HookRunner ──
                 if let Some(ref registry) = reg {
                     let hr = registry.hook_runner();
-                    match &event {
-                        AgentEvent::AgentStart => {
-                            *turn_index
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
-                            hr.fire_agent_start(Some(&ext_ctx)).await;
-                        }
-                        AgentEvent::AgentEnd { messages } => {
-                            let msgs: Vec<serde_json::Value> = messages
-                                .iter()
-                                .map(|m| serde_json::to_value(m).unwrap_or_default())
-                                .collect();
-                            let ext_ctx_ae = ext_ctx.clone();
-                            hr.fire_agent_end(&msgs, Some(&ext_ctx_ae)).await;
-                        }
-                        AgentEvent::TurnStart => {
-                            let ti = *turn_index
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            hr.fire_turn_start(
-                                ti,
-                                chrono::Utc::now().timestamp_millis(),
-                                Some(&ext_ctx),
-                            )
-                            .await;
-                        }
-                        AgentEvent::TurnEnd {
-                            message,
-                            tool_results,
-                        } => {
-                            let ti = *turn_index
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let msg_val = serde_json::to_value(message).unwrap_or_default();
-                            let tr_val: Vec<serde_json::Value> = tool_results
-                                .iter()
-                                .map(|tr| serde_json::to_value(tr).unwrap_or_default())
-                                .collect();
-                            let ext_ctx_te = ext_ctx.clone();
-                            hr.fire_turn_end(
-                                ti,
-                                &msg_val,
-                                &tr_val,
-                                chrono::Utc::now().timestamp_millis(),
-                                Some(&ext_ctx_te),
-                            )
-                            .await;
-                            *turn_index
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-                        }
-                        AgentEvent::MessageStart { message } => {
-                            let msg_val = serde_json::to_value(message).unwrap_or_default();
-                            hr.fire_message_start(&msg_val, Some(&ext_ctx)).await;
-                        }
-                        AgentEvent::MessageUpdate {
-                            message,
-                            assistant_message_event,
-                        } => {
-                            let msg_val = serde_json::to_value(message).unwrap_or_default();
-                            let ame_val =
-                                serde_json::to_value(assistant_message_event).unwrap_or_default();
-                            hr.fire_message_update(&msg_val, &ame_val, Some(&ext_ctx))
+                    if hr.has_handlers() {
+                        match &event {
+                            AgentEvent::AgentStart => {
+                                *turn_index
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+                                hr.fire_agent_start(Some(&ext_ctx)).await;
+                            }
+                            AgentEvent::AgentEnd { messages } => {
+                                let msgs: Vec<serde_json::Value> = messages
+                                    .iter()
+                                    .map(|m| serde_json::to_value(m).unwrap_or_default())
+                                    .collect();
+                                let ext_ctx_ae = ext_ctx.clone();
+                                hr.fire_agent_end(&msgs, Some(&ext_ctx_ae)).await;
+                            }
+                            AgentEvent::TurnStart => {
+                                let ti = *turn_index
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                hr.fire_turn_start(
+                                    ti,
+                                    chrono::Utc::now().timestamp_millis(),
+                                    Some(&ext_ctx),
+                                )
                                 .await;
-                        }
-                        AgentEvent::MessageEnd { message } => {
-                            let msg_val = serde_json::to_value(message).unwrap_or_default();
-                            // Fire void hook (notification) to all handlers
-                            hr.fire_message_end(&msg_val, Some(&ext_ctx)).await;
-                            // Run modifying hook to allow extensions to modify the message
-                            if let Some(ref registry) = reg {
-                                if let Some(mut replacement_val) =
-                                    crate::core::extensions::dispatcher::dispatch_message_end(
-                                        registry, &msg_val, &ext_ctx,
-                                    )
-                                    .await
-                                {
-                                    // Normalize null content to empty array, matching TS behavior:
-                                    // extension handlers can return messages with null/missing content;
-                                    // normalize so it never enters agent state or session history.
-                                    if let Some(role) =
-                                        replacement_val.get("role").and_then(|r| r.as_str())
+                            }
+                            AgentEvent::TurnEnd {
+                                message,
+                                tool_results,
+                            } => {
+                                let ti = *turn_index
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let msg_val = serde_json::to_value(message).unwrap_or_default();
+                                let tr_val: Vec<serde_json::Value> = tool_results
+                                    .iter()
+                                    .map(|tr| serde_json::to_value(tr).unwrap_or_default())
+                                    .collect();
+                                let ext_ctx_te = ext_ctx.clone();
+                                hr.fire_turn_end(
+                                    ti,
+                                    &msg_val,
+                                    &tr_val,
+                                    chrono::Utc::now().timestamp_millis(),
+                                    Some(&ext_ctx_te),
+                                )
+                                .await;
+                                *turn_index
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                            }
+                            AgentEvent::MessageStart { message } => {
+                                let msg_val = serde_json::to_value(message).unwrap_or_default();
+                                hr.fire_message_start(&msg_val, Some(&ext_ctx)).await;
+                            }
+                            AgentEvent::MessageUpdate {
+                                message,
+                                assistant_message_event,
+                            } => {
+                                // Per-delta JSON serialization is expensive; skip
+                                // entirely when no handler opts into message_update.
+                                if hr.has_message_update_handlers() {
+                                    let msg_val = serde_json::to_value(message).unwrap_or_default();
+                                    let ame_val = serde_json::to_value(assistant_message_event)
+                                        .unwrap_or_default();
+                                    hr.fire_message_update(&msg_val, &ame_val, Some(&ext_ctx))
+                                        .await;
+                                }
+                            }
+                            AgentEvent::MessageEnd { message } => {
+                                let msg_val = serde_json::to_value(message).unwrap_or_default();
+                                // Fire void hook (notification) to all handlers
+                                hr.fire_message_end(&msg_val, Some(&ext_ctx)).await;
+                                // Run modifying hook to allow extensions to modify the message
+                                if let Some(ref registry) = reg {
+                                    if let Some(mut replacement_val) =
+                                        crate::core::extensions::dispatcher::dispatch_message_end(
+                                            registry, &msg_val, &ext_ctx,
+                                        )
+                                        .await
                                     {
-                                        let needs_normalize = matches!(
-                                            role,
-                                            "user" | "assistant" | "toolResult" | "custom"
-                                        ) && replacement_val
-                                            .get("content")
-                                            .map(|c| c.is_null())
-                                            .unwrap_or(false);
-                                        if needs_normalize {
-                                            if let Some(obj) = replacement_val.as_object_mut() {
-                                                obj.insert(
-                                                    "content".to_string(),
-                                                    serde_json::Value::Array(Vec::new()),
-                                                );
+                                        // Normalize null content to empty array, matching TS behavior:
+                                        // extension handlers can return messages with null/missing content;
+                                        // normalize so it never enters agent state or session history.
+                                        if let Some(role) =
+                                            replacement_val.get("role").and_then(|r| r.as_str())
+                                        {
+                                            let needs_normalize = matches!(
+                                                role,
+                                                "user" | "assistant" | "toolResult" | "custom"
+                                            ) && replacement_val
+                                                .get("content")
+                                                .map(|c| c.is_null())
+                                                .unwrap_or(false);
+                                            if needs_normalize {
+                                                if let Some(obj) = replacement_val.as_object_mut() {
+                                                    obj.insert(
+                                                        "content".to_string(),
+                                                        serde_json::Value::Array(Vec::new()),
+                                                    );
+                                                }
                                             }
                                         }
-                                    }
-                                    if let Ok(replacement_msg) = serde_json::from_value::<
-                                        pi_agent_core::types::AgentMessage,
-                                    >(
-                                        replacement_val
-                                    ) {
-                                        agent.replace_last_message(replacement_msg).await;
+                                        if let Ok(replacement_msg) = serde_json::from_value::<
+                                            pi_agent_core::types::AgentMessage,
+                                        >(
+                                            replacement_val
+                                        ) {
+                                            agent.replace_last_message(replacement_msg).await;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        AgentEvent::ToolExecutionStart {
-                            tool_call_id,
-                            tool_name,
-                            args,
-                        } => {
-                            hr.fire_tool_execution_start(
-                                tool_call_id.as_str(),
-                                tool_name.as_str(),
+                            AgentEvent::ToolExecutionStart {
+                                tool_call_id,
+                                tool_name,
                                 args,
-                                Some(&ext_ctx),
-                            )
-                            .await;
-                        }
-                        AgentEvent::ToolExecutionUpdate {
-                            tool_call_id,
-                            tool_name,
-                            args,
-                            partial_result,
-                        } => {
-                            hr.fire_tool_execution_update(
-                                tool_call_id.as_str(),
-                                tool_name.as_str(),
+                            } => {
+                                hr.fire_tool_execution_start(
+                                    tool_call_id.as_str(),
+                                    tool_name.as_str(),
+                                    args,
+                                    Some(&ext_ctx),
+                                )
+                                .await;
+                            }
+                            AgentEvent::ToolExecutionUpdate {
+                                tool_call_id,
+                                tool_name,
                                 args,
                                 partial_result,
-                                Some(&ext_ctx),
-                            )
-                            .await;
-                        }
+                            } => {
+                                hr.fire_tool_execution_update(
+                                    tool_call_id.as_str(),
+                                    tool_name.as_str(),
+                                    args,
+                                    partial_result,
+                                    Some(&ext_ctx),
+                                )
+                                .await;
+                            }
 
-                        AgentEvent::ToolExecutionEnd {
-                            tool_call_id,
-                            tool_name,
-                            result,
-                            is_error,
-                        } => {
-                            hr.fire_tool_execution_end(
-                                tool_call_id.as_str(),
-                                tool_name.as_str(),
+                            AgentEvent::ToolExecutionEnd {
+                                tool_call_id,
+                                tool_name,
                                 result,
-                                *is_error,
-                                Some(&ext_ctx),
-                            )
-                            .await;
+                                is_error,
+                            } => {
+                                hr.fire_tool_execution_end(
+                                    tool_call_id.as_str(),
+                                    tool_name.as_str(),
+                                    result,
+                                    *is_error,
+                                    Some(&ext_ctx),
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
                 // ── 3. Emit to session event listeners ──
-                let session_event = match &event {
+                let is_turn_end = matches!(event, AgentEvent::TurnEnd { .. });
+                let is_message_end = matches!(event, AgentEvent::MessageEnd { .. });
+                let session_event = match event {
                     AgentEvent::AgentEnd { messages } => {
                         // Compute will_retry, matching TS _handleAgentEvent
                         // which calls _willRetryAfterAgentEnd(event).
@@ -3314,10 +3329,14 @@ impl AgentSession {
                         // TS passes this.model?.contextWindow ?? 0; the
                         // listener cannot await agent state, so usage-based
                         // overflow cases are disabled (error patterns only).
-                        let will_retry =
-                            will_retry_after_agent_end(messages, retry_attempt, &retry_settings, 0);
+                        let will_retry = will_retry_after_agent_end(
+                            &messages,
+                            retry_attempt,
+                            &retry_settings,
+                            0,
+                        );
                         AgentSessionEvent::AgentEnd {
-                            messages: messages.clone(),
+                            messages,
                             will_retry,
                         }
                     }
@@ -3327,30 +3346,28 @@ impl AgentSession {
                         message,
                         tool_results,
                     } => AgentSessionEvent::TurnEnd {
-                        message: message.clone(),
-                        tool_results: tool_results.clone(),
+                        message,
+                        tool_results,
                     },
-                    AgentEvent::MessageStart { message } => AgentSessionEvent::MessageStart {
-                        message: message.clone(),
-                    },
+                    AgentEvent::MessageStart { message } => {
+                        AgentSessionEvent::MessageStart { message }
+                    }
                     AgentEvent::MessageUpdate {
                         message,
                         assistant_message_event,
                     } => AgentSessionEvent::MessageUpdate {
-                        message: message.clone(),
-                        assistant_message_event: assistant_message_event.clone(),
+                        message,
+                        assistant_message_event,
                     },
-                    AgentEvent::MessageEnd { message } => AgentSessionEvent::MessageEnd {
-                        message: message.clone(),
-                    },
+                    AgentEvent::MessageEnd { message } => AgentSessionEvent::MessageEnd { message },
                     AgentEvent::ToolExecutionStart {
                         tool_call_id,
                         tool_name,
                         args,
                     } => AgentSessionEvent::ToolExecutionStart {
-                        tool_call_id: tool_call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        args: args.clone(),
+                        tool_call_id,
+                        tool_name,
+                        args,
                     },
                     AgentEvent::ToolExecutionUpdate {
                         tool_call_id,
@@ -3358,10 +3375,10 @@ impl AgentSession {
                         args,
                         partial_result,
                     } => AgentSessionEvent::ToolExecutionUpdate {
-                        tool_call_id: tool_call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        args: args.clone(),
-                        partial_result: partial_result.clone(),
+                        tool_call_id,
+                        tool_name,
+                        args,
+                        partial_result,
                     },
                     AgentEvent::ToolExecutionEnd {
                         tool_call_id,
@@ -3369,10 +3386,10 @@ impl AgentSession {
                         result,
                         is_error,
                     } => AgentSessionEvent::ToolExecutionEnd {
-                        tool_call_id: tool_call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        result: result.clone(),
-                        is_error: *is_error,
+                        tool_call_id,
+                        tool_name,
+                        result,
+                        is_error,
                     },
                 };
                 {
@@ -3391,16 +3408,15 @@ impl AgentSession {
                 // this is the first point a context-only custom message can be inserted
                 // without splitting a tool call from its result. Flushing here also
                 // picks up messages queued by `turn_end` handlers (TS `_handleAgentEvent`).
-                if matches!(event, AgentEvent::TurnEnd { .. }) {
+                if is_turn_end {
                     flush_pending_custom_messages(&pending_custom, &sm, &listeners, &agent).await;
                 }
 
                 // ── 4. Handle session persistence ──
                 // NOTE: re-read the last message from agent state (not `event.message`)
                 // so an extension's `replace_last_message` is what gets persisted.
-                if let AgentEvent::MessageEnd { .. } = event {
-                    let state = agent.state().await;
-                    let persist_msg = state.messages.last().cloned();
+                if is_message_end {
+                    let persist_msg = agent.with_state(|s| s.messages.last().cloned()).await;
                     if let Some(ref message) = persist_msg {
                         match message {
                             AgentMessage::Custom {
@@ -3500,7 +3516,7 @@ impl AgentSession {
     }
 
     pub async fn get_messages(&self) -> Vec<AgentMessage> {
-        self.agent.state().await.messages
+        self.agent.messages().await
     }
 
     /// Load messages from the session manager's file entries into
@@ -3535,15 +3551,15 @@ impl AgentSession {
     }
 
     pub async fn get_system_prompt(&self) -> String {
-        self.agent.state().await.system_prompt
+        self.agent.system_prompt().await
     }
 
     pub async fn get_model(&self) -> Model {
-        self.agent.state().await.model
+        self.agent.model().await
     }
 
     pub async fn get_thinking_level(&self) -> ThinkingLevel {
-        self.agent.state().await.thinking_level
+        self.agent.thinking_level().await
     }
 
     pub fn get_cwd(&self) -> &str {
@@ -3698,14 +3714,13 @@ impl AgentSession {
     }
 
     pub async fn get_error_message(&self) -> Option<String> {
-        self.agent.state().await.error_message.clone()
+        self.agent.error_message().await
     }
 
     /// Get context usage information, matching TS getContextUsage().
     /// Returns None if no model is set or context window is unknown.
     pub async fn get_context_usage(&self) -> Option<ContextUsage> {
-        let state = self.agent.state().await;
-        let context_window = state.model.context_window;
+        let context_window = self.agent.model().await.context_window;
         if context_window == 0 {
             return None;
         }
@@ -3773,8 +3788,15 @@ impl AgentSession {
 
         // TS `estimateContextTokens`: use the last valid assistant usage as
         // the base and estimate only the trailing messages after it.
-        let messages = &state.messages;
-        let total_tokens = crate::core::compaction::estimate_context_tokens(messages).tokens;
+        let (total_tokens, messages_count) = self
+            .agent
+            .with_state(|s| {
+                (
+                    crate::core::compaction::estimate_context_tokens(&s.messages).tokens,
+                    s.messages.len(),
+                )
+            })
+            .await;
 
         Some(ContextUsage {
             total_tokens,
@@ -3783,7 +3805,7 @@ impl AgentSession {
             output_tokens: 0,
             cache_read_tokens: None,
             cache_write_tokens: None,
-            messages_count: messages.len(),
+            messages_count,
         })
     }
 
@@ -3794,7 +3816,7 @@ impl AgentSession {
 
     /// Get text content of the last assistant message, matching TS.
     pub async fn get_last_assistant_text(&self) -> Option<String> {
-        let messages = self.agent.state().await.messages;
+        let messages = self.agent.messages().await;
         for msg in messages.iter().rev() {
             if let AgentMessage::Assistant {
                 content,
@@ -4743,8 +4765,8 @@ impl AgentSession {
 
         // Validate model and auth before sending,
         // matching TS prompt() which checks model and auth.
-        let state = self.agent.state().await;
-        if state.model.id.is_empty() {
+        let model = self.agent.model().await;
+        if model.id.is_empty() {
             if let Some(cb) = &opts.preflight_result {
                 cb(false);
             }
@@ -4754,10 +4776,7 @@ impl AgentSession {
                 ),
             );
         }
-        let auth_result = self
-            .model_registry
-            .get_api_key_and_headers(&state.model)
-            .await;
+        let auth_result = self.model_registry.get_api_key_and_headers(&model).await;
         match auth_result {
             Ok(r) if !r.ok => {
                 if let Some(cb) = &opts.preflight_result {
@@ -4765,14 +4784,14 @@ impl AgentSession {
                 }
                 // OAuth providers get a re-auth hint (matching TS prompt()
                 // which checks isUsingOAuth before the generic no-key error).
-                if self.model_registry.is_using_oauth(&state.model) {
+                if self.model_registry.is_using_oauth(&model) {
                     return Err(format!(
                         "Authentication failed for \"{}\". Credentials may have expired or network is unavailable. Run '/login {}' to re-authenticate.",
-                        state.model.provider, state.model.provider
+                        model.provider, model.provider
                     ));
                 }
                 return Err(crate::core::auth_guidance::format_no_api_key_found_message(
-                    &state.model.provider,
+                    &model.provider,
                     &crate::config::get_docs_path().to_string_lossy(),
                 ));
             }
@@ -4784,8 +4803,6 @@ impl AgentSession {
             }
             _ => {}
         }
-        drop(state);
-
         // Check if we need to compact before sending (catches aborted responses),
         // matching TS prompt() which calls _checkCompaction(lastAssistant, false)
         // with the last assistant message (searched from the end, not just the
@@ -5082,7 +5099,10 @@ References are relative to {}.
         // inject custom messages (matching TS emitBeforeAgentStart).
         let mut extension_messages: Option<Vec<AgentMessage>> = None;
         if let Some(ref registry) = self.extension_registry {
-            let state = self.agent.state().await;
+            let (state_messages, state_system_prompt) = self
+                .agent
+                .with_state(|s| (s.messages.clone(), s.system_prompt.clone()))
+                .await;
             let images_ref = images.as_deref();
             // Dispatch against the base system prompt (matching TS which
             // passes this._baseSystemPrompt) so extension modifications don't
@@ -5096,7 +5116,7 @@ References are relative to {}.
                 crate::core::extensions::dispatcher::DispatchBeforeAgentStartParams {
                     registry,
                     system_prompt: &base_prompt,
-                    messages: &state.messages,
+                    messages: &state_messages,
                     images: images_ref,
                     system_prompt_options: None,
                     ext_ctx: &self.ext_ctx,
@@ -5111,7 +5131,7 @@ References are relative to {}.
                 return Ok(());
             }
             // Apply the modified system prompt from extensions
-            if result.system_prompt != state.system_prompt {
+            if result.system_prompt != state_system_prompt {
                 self.agent.set_system_prompt(result.system_prompt).await;
             }
             extension_messages = result.messages;
@@ -5160,7 +5180,7 @@ References are relative to {}.
     /// Context overflow is NOT retryable (handled by compaction instead).
     /// Matches TS _isRetryableError().
     async fn _is_retryable_error(&self, message: &AgentMessage) -> bool {
-        let context_window = self.agent.state().await.model.context_window;
+        let context_window = self.agent.model().await.context_window;
         is_retryable_error(message, context_window)
     }
 
@@ -5286,8 +5306,8 @@ References are relative to {}.
             // This handles the case where user switched from a smaller-context model
             // to a larger-context model - the overflow error from the old model
             // should not trigger compaction for the new model.
-            let state = self.agent.state().await;
-            let same_model = state.model.provider == *provider && state.model.id == *model;
+            let current_model = self.agent.model().await;
+            let same_model = current_model.provider == *provider && current_model.id == *model;
 
             // Skip compaction checks if this assistant message is older than the latest
             // compaction boundary. This prevents a stale pre-compaction usage/error
@@ -5319,7 +5339,7 @@ References are relative to {}.
             }
 
             if same_model {
-                let context_window = state.model.context_window;
+                let context_window = current_model.context_window;
                 // Check for context overflow (matching TS isContextOverflow:
                 // error-message patterns, silent usage overflow, and
                 // length-stop overflow).
@@ -5365,7 +5385,7 @@ References are relative to {}.
                                 // limit (one bounded compact-and-retry).
                                 pi_agent_core::pi_ai::utils::overflow::is_recoverable_length(
                                     &msg,
-                                    state.model.max_tokens,
+                                    current_model.max_tokens,
                                 ),
                             )
                         }
@@ -5525,7 +5545,10 @@ References are relative to {}.
         // Dispatch before_agent_start to extensions before the agent loop starts.
         // Extensions can cancel the agent start or modify the system prompt.
         if let Some(ref registry) = self.extension_registry {
-            let state = self.agent.state().await;
+            let (state_messages, state_system_prompt) = self
+                .agent
+                .with_state(|s| (s.messages.clone(), s.system_prompt.clone()))
+                .await;
             // Extract images from content blocks for extension dispatch
             let images: Vec<ContentBlock> = content
                 .iter()
@@ -5546,7 +5569,7 @@ References are relative to {}.
                 crate::core::extensions::dispatcher::DispatchBeforeAgentStartParams {
                     registry,
                     system_prompt: &base_prompt,
-                    messages: &state.messages,
+                    messages: &state_messages,
                     images: images_ref,
                     system_prompt_options: None,
                     ext_ctx: &self.ext_ctx,
@@ -5557,7 +5580,7 @@ References are relative to {}.
                 return;
             }
             // Apply the modified system prompt from extensions
-            if result.system_prompt != state.system_prompt {
+            if result.system_prompt != state_system_prompt {
                 self.agent.set_system_prompt(result.system_prompt).await;
             }
         }
@@ -5594,8 +5617,8 @@ References are relative to {}.
 
         let model_id = model.id.clone();
         let model_provider = model.provider.clone();
-        let state = self.agent.state().await;
-        let previous_model_id = state.model.id.clone();
+        let previous_model_snapshot = self.agent.model().await;
+        let previous_model_id = previous_model_snapshot.id.clone();
         let previous_model = if previous_model_id.is_empty() {
             None
         } else {
@@ -5633,7 +5656,7 @@ References are relative to {}.
         // which skips when modelsAreEqual(previous, next)).
         // Note: TS only sends model_select to extension runner, not as session event
         let same_model = previous_model.as_deref() == Some(model_id.as_str())
-            && state.model.provider == model_provider;
+            && previous_model_snapshot.provider == model_provider;
         if !same_model {
             if let Some(ref registry) = self.extension_registry {
                 crate::core::extensions::dispatcher::dispatch_model_select(
@@ -5684,7 +5707,7 @@ References are relative to {}.
         if let Some(level) = from_settings {
             return level;
         }
-        self.agent.state().await.thinking_level
+        self.agent.thinking_level().await
     }
 
     /// Set the thinking level on the agent.
@@ -5693,16 +5716,15 @@ References are relative to {}.
     /// Session-scoped unless `persist` is true (TS
     /// `setThinkingLevel(level, { persist })`, #8356).
     pub async fn set_thinking_level(&self, level: &str, persist: bool) {
-        let state = self.agent.state().await;
-        let available = pi_agent_core::pi_ai_types::get_supported_thinking_levels(&state.model);
+        let model = self.agent.model().await;
+        let available = pi_agent_core::pi_ai_types::get_supported_thinking_levels(&model);
         let effective = if available.contains(&level) {
             level.to_string()
         } else {
-            pi_agent_core::pi_ai_types::clamp_thinking_level(&state.model, level)
+            pi_agent_core::pi_ai_types::clamp_thinking_level(&model, level)
         };
-        let previous_level = state.thinking_level.clone();
+        let previous_level = self.agent.thinking_level().await;
         let is_changing = effective != previous_level;
-        drop(state);
 
         // Write through the shared state — `state()` returns a clone. The
         // level applies either way; only the persistence and the notification
@@ -5746,13 +5768,13 @@ References are relative to {}.
 
     /// Get available thinking levels for the current model, matching TS.
     pub async fn get_available_thinking_levels(&self) -> Vec<&'static str> {
-        let model = self.agent.state().await.model;
+        let model = self.agent.model().await;
         pi_agent_core::pi_ai_types::get_supported_thinking_levels(&model)
     }
 
     /// Check if the current model supports thinking/reasoning, matching TS.
     pub async fn supports_thinking(&self) -> bool {
-        self.agent.state().await.model.reasoning
+        self.agent.model().await.reasoning
     }
 
     /// Cycle to the next thinking level, matching TS cycleThinkingLevel().
@@ -5762,7 +5784,7 @@ References are relative to {}.
             return None;
         }
         let levels = self.get_available_thinking_levels().await;
-        let current = self.agent.state().await.thinking_level;
+        let current = self.agent.thinking_level().await;
         // TS uses levels.indexOf(this.thinkingLevel): -1 (not found) wraps to
         // the first level via (-1 + 1) % len == 0.
         let next_idx = match levels.iter().position(|&l| l == current) {
@@ -5798,7 +5820,7 @@ References are relative to {}.
             return None;
         }
 
-        let current_model = self.agent.state().await.model;
+        let current_model = self.agent.model().await;
         let current_idx = self
             .scoped_models
             .iter()
@@ -5821,8 +5843,7 @@ References are relative to {}.
         let model_provider = model.provider.clone();
 
         // Set model on agent state (matching TS _cycleScopedModel)
-        let state = self.agent.state().await;
-        let previous_model_id = state.model.id.clone();
+        let previous_model_id = self.agent.model().await.id;
         let previous_model = if previous_model_id.is_empty() {
             None
         } else {
@@ -5848,7 +5869,7 @@ References are relative to {}.
             .await;
         self.set_thinking_level(&tl, false).await;
         // TS returns this.thinkingLevel (the clamped current value).
-        let effective_tl = self.agent.state().await.thinking_level;
+        let effective_tl = self.agent.thinking_level().await;
 
         // Dispatch model_select to extensions (matching TS _emitModelSelect)
         // Note: TS only sends model_select to extension runner, not as session event
@@ -5878,7 +5899,7 @@ References are relative to {}.
             return None;
         }
 
-        let current_model = self.agent.state().await.model;
+        let current_model = self.agent.model().await;
         let current_idx = available_models
             .iter()
             .position(|m| m.provider == current_model.provider && m.id == current_model.id)
@@ -5912,7 +5933,7 @@ References are relative to {}.
         // Re-clamp thinking level for the new model's capabilities.
         let tl = self._get_thinking_level_for_model_switch(None, None).await;
         self.set_thinking_level(&tl, false).await;
-        let effective_tl = self.agent.state().await.thinking_level;
+        let effective_tl = self.agent.thinking_level().await;
 
         // Dispatch model_select to extensions (matching TS _emitModelSelect)
         if let Some(ref registry) = self.extension_registry {
@@ -5956,10 +5977,16 @@ References are relative to {}.
     pub async fn check_auto_compact(&self) -> bool {
         use crate::core::compaction;
 
-        let state = self.agent.state().await;
-        let context_window = state.model.context_window.max(1);
-        let messages = state.messages;
-        let total_tokens = compaction::compaction_trigger_tokens(&messages);
+        let (model, total_tokens) = self
+            .agent
+            .with_state(|s| {
+                (
+                    s.model.clone(),
+                    compaction::compaction_trigger_tokens(&s.messages),
+                )
+            })
+            .await;
+        let context_window = model.context_window.max(1);
 
         // Per-model budgets apply to the model the session is on
         // (TS `getCompactionSettings(this.model)`).
@@ -5967,7 +5994,7 @@ References are relative to {}.
             .compaction_settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .for_model(&state.model.provider, &state.model.id);
+            .for_model(&model.provider, &model.id);
         compaction::should_compact(total_tokens, context_window, &settings)
     }
 
@@ -6065,7 +6092,7 @@ References are relative to {}.
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 settings.clone()
             };
-            let model = self.agent.state().await.model;
+            let model = self.agent.model().await;
             base.for_model(&model.provider, &model.id)
         };
 
@@ -6282,7 +6309,7 @@ References are relative to {}.
             return format!("Compacted {} messages", fallback_message_count);
         };
 
-        let model = self.agent.state().await.model;
+        let model = self.agent.model().await;
         let llm_context = pi_agent_core::pi_ai_types::Context {
             system_prompt: Some(compaction::SUMMARIZATION_SYSTEM_PROMPT.to_string()),
             messages: vec![pi_agent_core::pi_ai_types::Message::User {
@@ -6880,7 +6907,7 @@ References are relative to {}.
             return false;
         }
         let outcome = {
-            let messages = self.agent.state().await.messages;
+            let messages = self.agent.messages().await;
             match messages.iter().rev().find_map(|m| match m {
                 pi_agent_core::types::AgentMessage::Assistant { stop_reason, .. } => {
                     Some(stop_reason.clone())
@@ -9014,7 +9041,7 @@ mod tests {
     #[tokio::test]
     async fn model_switch_prefers_the_per_model_thinking_level() {
         let session = build_settle_test_session(None).await;
-        let mut target = session.agent.state().await.model;
+        let mut target = session.agent.model().await;
         target.id = "claude-sonnet-5".to_string();
         target.provider = "anthropic".to_string();
 

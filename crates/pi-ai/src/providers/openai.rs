@@ -958,16 +958,33 @@ pub fn stream_openai(
     options: Option<&StreamOptions>,
 ) -> AssistantMessageEventStream {
     let model = model.clone();
-    // v0.87.1 `resolveTranscript(context, supportsMidConvoSystemMessages)`:
-    // collapse only for models that cannot accept mid-conversation system
-    // messages; otherwise preserve the transcript so the provider request
-    // carries them in place.
     let context = if get_compat(&model).supports_mid_convo_system_messages {
         context.clone()
     } else {
         context.collapsed()
     };
-    let owned_options = options.cloned();
+    stream_openai_common(model, context, options.cloned())
+}
+/// Owned-context variant used by the agent loop (avoids cloning the whole
+/// transcript at the provider boundary).
+#[must_use]
+pub fn stream_openai_owned(
+    model: Model,
+    context: Context,
+    options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
+    let context = if get_compat(&model).supports_mid_convo_system_messages {
+        context
+    } else {
+        context.into_collapsed()
+    };
+    stream_openai_common(model, context, options)
+}
+fn stream_openai_common(
+    model: Model,
+    context: Context,
+    owned_options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
     let api_key = owned_options
         .as_ref()
         .and_then(|o| o.api_key.clone())
@@ -1510,7 +1527,7 @@ async fn stream_openai_inner(
     // providers require a tools param when the conversation has tool history.
     let anchors_additions =
         compat.supports_mid_convo_system_messages && compat.supports_mid_convo_tool_additions;
-    let (request_tools, _) = crate::utils::transcript::transcript_request_tools(
+    let (request_tools, _) = crate::utils::transcript::resolve_transcript_tools_for(
         &context.messages,
         anchors_additions,
         context.tools.as_deref(),

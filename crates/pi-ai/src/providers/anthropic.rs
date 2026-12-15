@@ -1059,8 +1059,6 @@ pub fn stream_anthropic(
     options: Option<&StreamOptions>,
 ) -> AssistantMessageEventStream {
     let model = model.clone();
-    // Native mid-convo models keep the transcript system messages; others fold
-    // them into the leading prompt/tools (P1-7).
     let supports_mid_convo = get_anthropic_compat(&model)
         .supports_mid_convo_system_messages
         .unwrap_or(false);
@@ -1069,7 +1067,30 @@ pub fn stream_anthropic(
     } else {
         context.collapsed()
     };
-    let owned_options = options.cloned();
+    stream_anthropic_common(model, context, options.cloned())
+}
+/// Owned-context variant used by the agent loop.
+#[must_use]
+pub fn stream_anthropic_owned(
+    model: Model,
+    context: Context,
+    options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
+    let supports_mid_convo = get_anthropic_compat(&model)
+        .supports_mid_convo_system_messages
+        .unwrap_or(false);
+    let context = if supports_mid_convo {
+        context
+    } else {
+        context.into_collapsed()
+    };
+    stream_anthropic_common(model, context, options)
+}
+fn stream_anthropic_common(
+    model: Model,
+    context: Context,
+    owned_options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
     // Auth resolution (match TS `anthropicApiKeyAuth().resolve`):
     // explicit/stored api_key → apiKey; ANTHROPIC_AUTH_TOKEN → Bearer;
     // ANTHROPIC_OAUTH_TOKEN / ANTHROPIC_API_KEY → apiKey. OAuth tokens
@@ -1166,36 +1187,32 @@ async fn stream_anthropic_inner(
     // the request-level shorthand is only filled when the transcript was
     // collapsed for a model without mid-conversation system messages.
     let request_tools =
-        crate::utils::transcript::request_tools(&context.messages, context.tools.as_deref());
+        crate::utils::transcript::request_tools_typed(&context.messages, context.tools.as_deref());
     // Native tool changes (TS `nativeToolChanges`): only when the model accepts
     // mid-convo system messages and tool changes, has an initial active tool,
     // and no tool name is redefined.
-    let (native_initial_tools, native_later_tools, native_tool_changes) = if supports_mid_convo
-        && compat.supports_mid_convo_tool_changes.unwrap_or(false)
-    {
-        let values: Vec<Value> = serde_json::to_value(&context.messages)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let initial: Vec<crate::types::Tool> = match context.messages.first() {
-            Some(Message::System {
-                tools_added: Some(tools),
-                ..
-            }) => tools.clone(),
-            _ => Vec::new(),
+    let (native_initial_tools, native_later_tools, native_tool_changes) =
+        if supports_mid_convo && compat.supports_mid_convo_tool_changes.unwrap_or(false) {
+            let initial: Vec<crate::types::Tool> = match context.messages.first() {
+                Some(Message::System {
+                    tools_added: Some(tools),
+                    ..
+                }) => tools.clone(),
+                _ => Vec::new(),
+            };
+            let initial_names: std::collections::HashSet<String> =
+                initial.iter().map(|t| t.name.clone()).collect();
+            let later: Vec<crate::types::Tool> =
+                crate::utils::transcript::declared_tools_typed(&context.messages)
+                    .into_iter()
+                    .filter(|t| !initial_names.contains(&t.name))
+                    .collect();
+            let active = !initial.is_empty()
+                && !crate::utils::transcript::has_tool_redefinitions_typed(&context.messages);
+            (initial, later, active)
+        } else {
+            (Vec::new(), Vec::new(), false)
         };
-        let initial_names: std::collections::HashSet<String> =
-            initial.iter().map(|t| t.name.clone()).collect();
-        let later: Vec<crate::types::Tool> = crate::utils::transcript::get_declared_tools(&values)
-            .into_iter()
-            .filter(|t| !initial_names.contains(&t.name))
-            .collect();
-        let active =
-            !initial.is_empty() && !crate::utils::transcript::has_tool_redefinitions(&values);
-        (initial, later, active)
-    } else {
-        (Vec::new(), Vec::new(), false)
-    };
     let temperature = options.and_then(|o| o.temperature);
     // TS `buildParams`: managed-effort models (Claude Opus 5 / Fable 5.1 系)
     // always run adaptive thinking with a per-turn `output_config.effort`, and

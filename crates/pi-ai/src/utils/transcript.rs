@@ -168,6 +168,313 @@ pub fn create_initial_system_message(
     Some(Value::Object(obj))
 }
 
+// ============================================================================
+// Typed variants (avoid serializing the whole transcript to `Value`)
+// ============================================================================
+
+fn typed_system(
+    m: &crate::types::Message,
+) -> Option<(
+    &crate::types::SystemContent,
+    &Option<indexmap::IndexMap<String, Option<String>>>,
+    &Option<Vec<Tool>>,
+    &Option<Vec<ToolReference>>,
+    i64,
+)> {
+    match m {
+        crate::types::Message::System {
+            content,
+            sections,
+            tools_added,
+            tools_removed,
+            timestamp,
+        } => Some((content, sections, tools_added, tools_removed, *timestamp)),
+        _ => None,
+    }
+}
+
+fn typed_tools_added(m: &crate::types::Message) -> &[Tool] {
+    match m {
+        crate::types::Message::System {
+            tools_added: Some(tools),
+            ..
+        } => tools.as_slice(),
+        _ => &[],
+    }
+}
+
+/// Typed `getCurrentTools` over `Message` (no JSON round-trip).
+pub fn current_tools_typed(messages: &[crate::types::Message]) -> Vec<Tool> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_name: HashMap<String, Tool> = HashMap::new();
+    for message in messages {
+        let Some((_, _, tools_added, tools_removed, _)) = typed_system(message) else {
+            continue;
+        };
+        if let Some(removed) = tools_removed {
+            for r in removed {
+                by_name.remove(&r.name);
+                order.retain(|n| n != &r.name);
+            }
+        }
+        if let Some(added) = tools_added {
+            for tool in added {
+                let name = tool.name.clone();
+                if !by_name.contains_key(&name) {
+                    order.push(name.clone());
+                }
+                by_name.insert(name, tool.clone());
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|n| by_name.remove(&n))
+        .collect()
+}
+
+/// Typed `getDeclaredTools` over `Message`.
+pub fn declared_tools_typed(messages: &[crate::types::Message]) -> Vec<Tool> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_name: HashMap<String, Tool> = HashMap::new();
+    for message in messages {
+        for tool in typed_tools_added(message) {
+            let name = tool.name.clone();
+            if !by_name.contains_key(&name) {
+                order.push(name.clone());
+            }
+            by_name.insert(name, tool.clone());
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|n| by_name.remove(&n))
+        .collect()
+}
+
+/// Typed `hasToolRedefinitions` over `Message`.
+pub fn has_tool_redefinitions_typed(messages: &[crate::types::Message]) -> bool {
+    let mut declared: HashMap<String, Tool> = HashMap::new();
+    for message in messages {
+        for tool in typed_tools_added(message) {
+            if let Some(previous) = declared.get(&tool.name) {
+                if !declarations_equal(previous, tool) {
+                    return true;
+                }
+            }
+            declared.insert(tool.name.clone(), tool.clone());
+        }
+    }
+    false
+}
+
+/// Typed `hasNonAdditiveToolChanges` over `Message`.
+pub fn has_non_additive_tool_changes_typed(messages: &[crate::types::Message]) -> bool {
+    let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for message in messages {
+        let Some((_, _, tools_added, tools_removed, _)) = typed_system(message) else {
+            continue;
+        };
+        if tools_removed.as_ref().is_some_and(|r| !r.is_empty()) {
+            return true;
+        }
+        if let Some(added) = tools_added {
+            for tool in added {
+                if !declared.insert(tool.name.clone()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Typed `resolveTranscriptTools` over `Message`.
+pub fn resolve_transcript_tools_typed(
+    messages: &[crate::types::Message],
+    supports_tool_additions: bool,
+) -> (Vec<Tool>, bool) {
+    let anchors = supports_tool_additions && !has_non_additive_tool_changes_typed(messages);
+    let request_tools = if anchors {
+        messages
+            .first()
+            .filter(|m| typed_system(m).is_some())
+            .map(typed_tools_added)
+            .unwrap_or_default()
+            .to_vec()
+    } else {
+        current_tools_typed(messages)
+    };
+    (request_tools, anchors)
+}
+
+/// Typed `resolveTranscriptTools` with shorthand fallback when the transcript
+/// has no system message.
+pub fn resolve_transcript_tools_for(
+    messages: &[crate::types::Message],
+    supports_tool_additions: bool,
+    shorthand: Option<&[Tool]>,
+) -> (Vec<Tool>, bool) {
+    if messages.iter().any(|m| typed_system(m).is_some()) {
+        resolve_transcript_tools_typed(messages, supports_tool_additions)
+    } else {
+        (shorthand.map_or_else(Vec::new, <[Tool]>::to_vec), false)
+    }
+}
+
+/// Typed `normalizeContext`: prepend the shorthand initial system message
+/// without a JSON round-trip.
+pub fn normalize_context_typed(
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+    messages: &[crate::types::Message],
+) -> Vec<crate::types::Message> {
+    let has_prompt = system_prompt.is_some_and(|s| !s.is_empty());
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    if has_prompt || has_tools {
+        out.push(crate::types::Message::System {
+            content: crate::types::SystemContent::Text(
+                system_prompt.unwrap_or_default().to_string(),
+            ),
+            sections: None,
+            tools_added: has_tools.then(|| tools.unwrap_or(&[]).to_vec()),
+            tools_removed: None,
+            timestamp: 0,
+        });
+    }
+    out.extend(messages.iter().cloned());
+    out
+}
+
+/// Typed `requestTools` (shorthand fallback when the transcript has no system
+/// message).
+pub fn request_tools_typed(
+    messages: &[crate::types::Message],
+    shorthand: Option<&[Tool]>,
+) -> Vec<Tool> {
+    if messages.iter().any(|m| typed_system(m).is_some()) {
+        current_tools_typed(messages)
+    } else {
+        shorthand.map_or_else(Vec::new, <[Tool]>::to_vec)
+    }
+}
+
+/// Typed `declaredTools` (shorthand fallback when the transcript has no system
+/// message).
+pub fn declared_tools_for(
+    messages: &[crate::types::Message],
+    shorthand: Option<&[Tool]>,
+) -> Vec<Tool> {
+    if messages.iter().any(|m| typed_system(m).is_some()) {
+        declared_tools_typed(messages)
+    } else {
+        shorthand.map_or_else(Vec::new, <[Tool]>::to_vec)
+    }
+}
+
+fn typed_content_text(content: &crate::types::SystemContent, separator: &str) -> String {
+    match content {
+        crate::types::SystemContent::Text(text) => text.clone(),
+        crate::types::SystemContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                crate::types::ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(separator),
+    }
+}
+
+/// Replay the transcript's system messages plus an optional shorthand initial
+/// system message into `(prompt, tools)` without JSON conversion.
+fn replay_system_typed(
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+    messages: &[crate::types::Message],
+) -> (String, Vec<Tool>) {
+    use crate::types::{Message, SystemContent};
+
+    let has_prompt = system_prompt.is_some_and(|s| !s.is_empty());
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    let initial = (has_prompt || has_tools).then(|| Message::System {
+        content: SystemContent::Text(system_prompt.unwrap_or_default().to_string()),
+        sections: None,
+        tools_added: has_tools.then(|| tools.unwrap_or(&[]).to_vec()),
+        tools_removed: None,
+        timestamp: 0,
+    });
+
+    let mut content_parts: Vec<String> = Vec::new();
+    let mut sections: Vec<(String, Option<String>)> = Vec::new();
+    let mut timestamp: Option<i64> = None;
+
+    for m in initial.iter().chain(messages.iter()) {
+        let Some((content, secs, _, _, ts)) = typed_system(m) else {
+            continue;
+        };
+        if timestamp.is_none() {
+            timestamp = Some(ts);
+        }
+        let text = typed_content_text(content, "\n");
+        if !text.is_empty() {
+            content_parts.push(text);
+        }
+        if let Some(secs) = secs {
+            for (name, value) in secs {
+                if let Some(entry) = sections.iter_mut().find(|(n, _)| n == name) {
+                    entry.1 = value.clone();
+                } else {
+                    sections.push((name.clone(), value.clone()));
+                }
+            }
+        }
+    }
+
+    if timestamp.is_none() {
+        return (String::new(), current_tools_typed(messages));
+    }
+
+    let mut parts: Vec<String> = vec![content_parts.join("\n\n")];
+    for (_, value) in &sections {
+        if let Some(text) = value {
+            parts.push(text.clone());
+        }
+    }
+    let prompt = parts
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let mut combined: Vec<Message> = Vec::with_capacity(messages.len() + 1);
+    if let Some(initial) = initial {
+        combined.push(initial);
+    }
+    combined.extend(messages.iter().cloned());
+    let tools = current_tools_typed(&combined);
+    (prompt, tools)
+}
+
+/// Typed effective system prompt (replays shorthand + transcript system msgs).
+pub fn effective_system_prompt_typed(
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+    messages: &[crate::types::Message],
+) -> String {
+    replay_system_typed(system_prompt, tools, messages).0
+}
+
+/// Typed effective tools (replays shorthand + transcript system msgs).
+pub fn effective_tools_typed(
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+    messages: &[crate::types::Message],
+) -> Vec<Tool> {
+    replay_system_typed(system_prompt, tools, messages).1
+}
+
 /// TS `normalizeContext`: fold `systemPrompt`/`tools` into a leading system
 /// message.
 pub fn normalize_context(
@@ -242,35 +549,10 @@ pub fn get_current_tools(messages: &[Value]) -> Vec<Tool> {
         .collect()
 }
 
-/// Serialize typed messages into the shape the transcript helpers read, or
-/// `None` when the transcript carries no system message.
-///
-/// After P1-7 the declarations live in the transcript's system messages and
-/// callers send no `Context.tools` shorthand. `Context::collapsed()` is the
-/// exception: for models without mid-conversation system messages it moves the
-/// declarations into the shorthand and drops the system messages, so the
-/// shorthand is authoritative exactly when no system message is present.
-fn transcript_values(messages: &[crate::types::Message]) -> Option<Vec<Value>> {
-    if !messages
-        .iter()
-        .any(|m| matches!(m, crate::types::Message::System { .. }))
-    {
-        return None;
-    }
-    serde_json::to_value(messages).ok()?.as_array().cloned()
-}
-
-fn shorthand_or_empty(shorthand: Option<&[Tool]>) -> Vec<Tool> {
-    shorthand.map_or_else(Vec::new, <[Tool]>::to_vec)
-}
-
 /// Tools a request must declare (TS `getCurrentTools(context.messages)`).
 #[must_use]
 pub fn request_tools(messages: &[crate::types::Message], shorthand: Option<&[Tool]>) -> Vec<Tool> {
-    transcript_values(messages).map_or_else(
-        || shorthand_or_empty(shorthand),
-        |values| get_current_tools(&values),
-    )
+    request_tools_typed(messages, shorthand)
 }
 
 /// Tools the request must declare plus whether `toolsAdded` on system messages
@@ -285,20 +567,14 @@ pub fn transcript_request_tools(
     supports_tool_additions: bool,
     shorthand: Option<&[Tool]>,
 ) -> (Vec<Tool>, bool) {
-    transcript_values(messages).map_or_else(
-        || (shorthand_or_empty(shorthand), false),
-        |values| resolve_transcript_tools(&values, supports_tool_additions),
-    )
+    resolve_transcript_tools_for(messages, supports_tool_additions, shorthand)
 }
 
 /// Every tool declared anywhere in the transcript
 /// (TS `getDeclaredTools(context.messages)`).
 #[must_use]
 pub fn declared_tools(messages: &[crate::types::Message], shorthand: Option<&[Tool]>) -> Vec<Tool> {
-    transcript_values(messages).map_or_else(
-        || shorthand_or_empty(shorthand),
-        |values| get_declared_tools(&values),
-    )
+    declared_tools_for(messages, shorthand)
 }
 
 /// TS `getCurrentSystemMessage`: replay all system messages into one.
@@ -549,6 +825,78 @@ mod tests {
 
     fn user(text: &str) -> Value {
         json!({"role": "user", "content": text, "timestamp": 0})
+    }
+
+    #[test]
+    fn typed_helpers_match_value_helpers() {
+        use crate::types::{ContentBlock, Message, SystemContent, ToolReference};
+        let mut sections = indexmap::IndexMap::new();
+        sections.insert("extra".to_string(), Some("more".to_string()));
+        let typed = vec![
+            Message::System {
+                content: SystemContent::Text("base".to_string()),
+                sections: Some(sections),
+                tools_added: Some(vec![tool("a"), tool("b")]),
+                tools_removed: None,
+                timestamp: 1,
+            },
+            Message::User {
+                content: vec![ContentBlock::text("hi")],
+                timestamp: 2,
+            },
+            Message::System {
+                content: SystemContent::Blocks(vec![ContentBlock::text("next")]),
+                sections: None,
+                tools_added: Some(vec![tool("c")]),
+                tools_removed: Some(vec![ToolReference {
+                    name: "a".to_string(),
+                }]),
+                timestamp: 3,
+            },
+        ];
+        let values = serde_json::to_value(&typed)
+            .unwrap()
+            .as_array()
+            .cloned()
+            .unwrap();
+        let names = |tools: Vec<Tool>| tools.into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(current_tools_typed(&typed)),
+            names(get_current_tools(&values))
+        );
+        assert_eq!(
+            names(declared_tools_typed(&typed)),
+            names(get_declared_tools(&values))
+        );
+        assert_eq!(
+            (
+                names(request_tools_typed(&typed, None)),
+                resolve_transcript_tools_for(&typed, true, None).1,
+            ),
+            (
+                names(get_current_tools(&values)),
+                resolve_transcript_tools(&values, true).1,
+            )
+        );
+        assert_eq!(
+            effective_system_prompt_typed(Some("shorthand"), Some(&[tool("x")]), &typed),
+            {
+                let normalized = normalize_context(Some("shorthand"), Some(&[tool("x")]), &values);
+                get_current_system_prompt(&normalized)
+            }
+        );
+        assert_eq!(
+            names(effective_tools_typed(
+                Some("shorthand"),
+                Some(&[tool("x")]),
+                &typed
+            )),
+            names(get_current_tools(&normalize_context(
+                Some("shorthand"),
+                Some(&[tool("x")]),
+                &values
+            )))
+        );
     }
 
     #[test]

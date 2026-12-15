@@ -248,7 +248,21 @@ fn validate_keywords(value: &Value, schema: &Value, path: &str) -> Result<(), St
             // TypeBox compiles the pattern as a JS RegExp. The Rust regex
             // crate covers the common subset; an unsupported pattern is
             // treated as non-matching rather than crashing.
-            if let Ok(re) = regex::Regex::new(pattern) {
+            let compiled = {
+                static PATTERN_CACHE: std::sync::LazyLock<
+                    std::sync::Mutex<std::collections::HashMap<String, Option<regex::Regex>>>,
+                > = std::sync::LazyLock::new(|| {
+                    std::sync::Mutex::new(std::collections::HashMap::new())
+                });
+                let mut cache = PATTERN_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache
+                    .entry(pattern.to_string())
+                    .or_insert_with(|| regex::Regex::new(pattern).ok())
+                    .clone()
+            };
+            if let Some(re) = compiled {
                 if !re.is_match(s) {
                     return Err(format!("{at}: must match pattern {pattern}"));
                 }

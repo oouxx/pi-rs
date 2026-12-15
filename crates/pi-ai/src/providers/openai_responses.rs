@@ -867,7 +867,7 @@ pub(crate) fn grammar_tool_input_properties(
         std::collections::HashMap::new();
     // The declarations live in the transcript (TS `getDeclaredTools`).
     let tools =
-        crate::utils::transcript::declared_tools(&context.messages, context.tools.as_deref());
+        crate::utils::transcript::declared_tools_for(&context.messages, context.tools.as_deref());
     for tool in &tools {
         if let Ok(Some(grammar)) =
             resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)
@@ -1905,7 +1905,7 @@ fn build_request_body(
     // The request-level list is the initial `toolsAdded` when additions anchor
     // it, else the current tool list (TS `resolveTranscriptTools`). The
     // shorthand fills in when the transcript was collapsed.
-    let (request_tools, anchors_additions) = crate::utils::transcript::transcript_request_tools(
+    let (request_tools, anchors_additions) = crate::utils::transcript::resolve_transcript_tools_for(
         &context.messages,
         deferred_loading_enabled,
         context.tools.as_deref(),
@@ -2048,14 +2048,13 @@ fn build_request_body(
 }
 
 /// Stream a completion from the `OpenAI` Responses API.
+#[must_use]
 pub fn stream_openai_responses(
     model: &Model,
     context: &Context,
     options: Option<&StreamOptions>,
 ) -> AssistantMessageEventStream {
     let model = model.clone();
-    // Native mid-convo models keep the transcript system messages; others fold
-    // them into the leading prompt/tools (P1-7).
     let supports_mid_convo = get_compat(&model)
         .supports_mid_convo_system_messages
         .unwrap_or(false);
@@ -2064,7 +2063,30 @@ pub fn stream_openai_responses(
     } else {
         context.collapsed()
     };
-    let owned_options = options.cloned();
+    stream_openai_responses_common(model, context, options.cloned())
+}
+/// Owned-context variant used by the agent loop.
+#[must_use]
+pub fn stream_openai_responses_owned(
+    model: Model,
+    context: Context,
+    options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
+    let supports_mid_convo = get_compat(&model)
+        .supports_mid_convo_system_messages
+        .unwrap_or(false);
+    let context = if supports_mid_convo {
+        context
+    } else {
+        context.into_collapsed()
+    };
+    stream_openai_responses_common(model, context, options)
+}
+fn stream_openai_responses_common(
+    model: Model,
+    context: Context,
+    owned_options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
     let api_key = owned_options
         .as_ref()
         .and_then(|o| o.api_key.clone())

@@ -10,6 +10,103 @@ use pi_agent_core::types::AgentMessage;
 
 use crate::core::agent_session::AgentSessionEvent;
 
+/// Serialize an `AssistantMessageEvent` without its cumulative `partial`
+/// snapshot (TS `toJsonAssistantMessageEvent`). Avoids serializing the full
+/// partial message only to strip it afterwards.
+fn assistant_event_without_partial(
+    event: &pi_agent_core::pi_ai::types::AssistantMessageEvent,
+) -> Value {
+    use pi_agent_core::pi_ai::types::{AssistantMessageEvent as E, ContentBlock};
+    match event {
+        E::Start { .. } => serde_json::json!({ "type": "start" }),
+        E::TextStart { content_index, .. } => serde_json::json!({
+            "type": "text_start",
+            "contentIndex": content_index,
+        }),
+        E::TextDelta {
+            content_index,
+            delta,
+            ..
+        } => serde_json::json!({
+            "type": "text_delta",
+            "contentIndex": content_index,
+            "delta": delta,
+        }),
+        E::TextEnd {
+            content_index,
+            content,
+            ..
+        } => serde_json::json!({
+            "type": "text_end",
+            "contentIndex": content_index,
+            "content": content,
+        }),
+        E::ThinkingStart { content_index, .. } => serde_json::json!({
+            "type": "thinking_start",
+            "contentIndex": content_index,
+        }),
+        E::ThinkingDelta {
+            content_index,
+            delta,
+            ..
+        } => serde_json::json!({
+            "type": "thinking_delta",
+            "contentIndex": content_index,
+            "delta": delta,
+        }),
+        E::ThinkingEnd {
+            content_index,
+            content,
+            ..
+        } => serde_json::json!({
+            "type": "thinking_end",
+            "contentIndex": content_index,
+            "content": content,
+        }),
+        E::ToolCallStart {
+            content_index,
+            partial,
+        } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), Value::String("toolcall_start".into()));
+            obj.insert(
+                "contentIndex".into(),
+                Value::Number((*content_index).into()),
+            );
+            if let Some(ContentBlock::ToolCall { id, name, .. }) =
+                partial.content.get(*content_index)
+            {
+                obj.insert("id".into(), Value::String(id.clone()));
+                obj.insert("toolName".into(), Value::String(name.clone()));
+            }
+            Value::Object(obj)
+        }
+        E::ToolCallDelta {
+            content_index,
+            delta,
+            ..
+        } => serde_json::json!({
+            "type": "toolcall_delta",
+            "contentIndex": content_index,
+            "delta": delta,
+        }),
+        E::ToolCallEnd {
+            content_index,
+            tool_call,
+            ..
+        } => serde_json::json!({
+            "type": "toolcall_end",
+            "contentIndex": content_index,
+            "toolCall": tool_call,
+        }),
+        E::Done { .. } | E::Error { .. } => {
+            // Not emitted during message_update in practice; keep passthrough
+            // which contains no `partial` to strip.
+            serde_json::to_value(event).unwrap_or(Value::Null)
+        }
+    }
+}
+
 /// Convert a session event to its JSON wire shape (TS `toJsonEvent()`).
 pub fn to_json_event(event: &AgentSessionEvent) -> Value {
     let AgentSessionEvent::MessageUpdate {
@@ -26,30 +123,7 @@ pub fn to_json_event(event: &AgentSessionEvent) -> Value {
         return Value::Null;
     };
 
-    let mut ame = serde_json::to_value(assistant_message_event).unwrap_or(Value::Null);
-    if let Some(obj) = ame.as_object_mut() {
-        obj.remove("partial");
-    }
-    // `toolcall_start` strips `partial` but exposes the tool's identity instead,
-    // so a consumer can label the call before its arguments stream in
-    // (TS `toJsonAssistantMessageEvent`).
-    if let pi_agent_core::pi_ai_types::AssistantMessageEvent::ToolCallStart {
-        content_index,
-        partial,
-    } = assistant_message_event
-    {
-        let tool_call = match partial.content.get(*content_index) {
-            Some(pi_agent_core::pi_ai_types::ContentBlock::ToolCall { id, name, .. }) => {
-                Some((id.clone(), name.clone()))
-            }
-            _ => None,
-        };
-        if let (Some((id, name)), Some(obj)) = (tool_call, ame.as_object_mut()) {
-            obj.insert("id".to_string(), Value::String(id));
-            obj.insert("toolName".to_string(), Value::String(name));
-        }
-    }
-
+    let ame = assistant_event_without_partial(assistant_message_event);
     serde_json::json!({
         "type": "message_update",
         "usage": usage,

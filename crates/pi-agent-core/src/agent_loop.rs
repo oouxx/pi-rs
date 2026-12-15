@@ -744,12 +744,15 @@ async fn stream_assistant_response(
     signal: &Option<tokio::sync::watch::Receiver<bool>>,
     emit: &AgentEventSink,
 ) -> Result<AssistantMessage, Box<dyn std::error::Error + Send + Sync>> {
-    let mut messages = context.messages.clone();
-    if let Some(transform) = transform_context {
-        messages = transform(messages, signal.clone()).await;
-    }
-
-    let mut llm_messages = convert_to_llm(&messages);
+    // Only clone the transcript when a transform hook actually needs an owned
+    // copy; otherwise convert directly from the current context (TS
+    // `streamAssistantResponse` reads `context.messages` by reference).
+    let mut llm_messages = if let Some(transform) = transform_context {
+        let messages = transform(context.messages.clone(), signal.clone()).await;
+        convert_to_llm(&messages)
+    } else {
+        convert_to_llm(&context.messages)
+    };
     // The request is built from the transcript (P1-7): ensure a leading system
     // message carries the prompt/tools. `run_agent_loop` already materializes
     // one; direct callers may pass the shorthand instead.
@@ -800,8 +803,10 @@ async fn stream_assistant_response(
         match &event {
             AssistantMessageEvent::Start { partial } => {
                 partial_message = Some(partial.clone());
-                context.messages.push(agent_message_from_assistant(partial));
                 added_partial = true;
+                // The placeholder isn't visible to anyone until the stream ends;
+                // push the final message once in Done/Error instead of cloning
+                // the partial into `context.messages` on every delta.
                 emit(AgentEvent::MessageStart {
                     message: agent_message_from_assistant(partial),
                 })
@@ -818,8 +823,6 @@ async fn stream_assistant_response(
             | AssistantMessageEvent::ToolCallEnd { partial, .. } => {
                 if partial_message.is_some() {
                     partial_message = Some(partial.clone());
-                    let last_idx = context.messages.len() - 1;
-                    context.messages[last_idx] = agent_message_from_assistant(partial);
                     emit(AgentEvent::MessageUpdate {
                         message: agent_message_from_assistant(partial),
                         assistant_message_event: event,
@@ -856,22 +859,16 @@ async fn stream_assistant_response(
                         }
                     }
                 }
-                if added_partial {
-                    let last_idx = context.messages.len() - 1;
-                    context.messages[last_idx] = agent_message_from_assistant(&final_message);
-                } else {
-                    context
-                        .messages
-                        .push(agent_message_from_assistant(&final_message));
-                }
+                let final_agent = agent_message_from_assistant(&final_message);
+                context.messages.push(final_agent.clone());
                 if !added_partial {
                     emit(AgentEvent::MessageStart {
-                        message: agent_message_from_assistant(&final_message),
+                        message: final_agent.clone(),
                     })
                     .await;
                 }
                 emit(AgentEvent::MessageEnd {
-                    message: agent_message_from_assistant(&final_message),
+                    message: final_agent,
                 })
                 .await;
                 return Ok(final_message);
@@ -898,20 +895,16 @@ async fn stream_assistant_response(
         deferred: None,
     });
 
-    if added_partial {
-        let last_idx = context.messages.len() - 1;
-        context.messages[last_idx] = agent_message_from_assistant(&final_msg);
-    } else {
-        context
-            .messages
-            .push(agent_message_from_assistant(&final_msg));
+    let final_agent = agent_message_from_assistant(&final_msg);
+    context.messages.push(final_agent.clone());
+    if !added_partial {
         emit(AgentEvent::MessageStart {
-            message: agent_message_from_assistant(&final_msg),
+            message: final_agent.clone(),
         })
         .await;
     }
     emit(AgentEvent::MessageEnd {
-        message: agent_message_from_assistant(&final_msg),
+        message: final_agent,
     })
     .await;
 
@@ -990,6 +983,45 @@ pub struct AgentLoopConfig {
         Option<Arc<dyn Fn(u16, std::collections::HashMap<String, String>) + Send + Sync>>,
 }
 
+/// Replay system-message tool deltas over `AgentMessage`s without a JSON
+/// round-trip (match `utils::transcript::getCurrentTools`).
+fn current_tools_from_agent_messages<'a>(
+    messages: impl Iterator<Item = &'a AgentMessage>,
+) -> Vec<crate::pi_ai_types::Tool> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_name: std::collections::HashMap<String, crate::pi_ai_types::Tool> =
+        std::collections::HashMap::new();
+    for message in messages {
+        let AgentMessage::System {
+            tools_added,
+            tools_removed,
+            ..
+        } = message
+        else {
+            continue;
+        };
+        if let Some(removed) = tools_removed {
+            for r in removed {
+                by_name.remove(&r.name);
+                order.retain(|n| n != &r.name);
+            }
+        }
+        if let Some(added) = tools_added {
+            for tool in added {
+                let name = tool.name.clone();
+                if !by_name.contains_key(&name) {
+                    order.push(name.clone());
+                }
+                by_name.insert(name, tool.clone());
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|name| by_name.remove(&name))
+        .collect()
+}
+
 /// Declare tool-loadout changes to the model (TS `declareToolChanges`).
 ///
 /// `executable_tools` is what the runtime can execute; the transcript's system
@@ -1004,8 +1036,6 @@ pub fn declare_tool_changes(
     executable_tools: &[crate::pi_ai_types::Tool],
     pending: &[AgentMessage],
 ) -> Vec<AgentMessage> {
-    use crate::pi_ai_types::{get_current_tools, get_tool_state_changes};
-
     let system_index = pending
         .iter()
         .rposition(|m| matches!(m, AgentMessage::System { .. }));
@@ -1024,12 +1054,10 @@ pub fn declare_tool_changes(
         None => pending.to_vec(),
     };
 
-    let mut all: Vec<serde_json::Value> = context_messages
-        .iter()
-        .filter_map(|m| serde_json::to_value(m).ok())
-        .collect();
-    all.extend(baseline.iter().filter_map(|m| serde_json::to_value(m).ok()));
-    let (added, removed) = get_tool_state_changes(&get_current_tools(&all), executable_tools);
+    let current_tools =
+        current_tools_from_agent_messages(context_messages.iter().chain(baseline.iter()));
+    let (added, removed) =
+        crate::pi_ai_types::get_tool_state_changes(&current_tools, executable_tools);
     let unchanged = added.is_empty() && removed.is_empty();
 
     if let Some(idx) = system_index {
@@ -1172,19 +1200,18 @@ pub async fn run_agent_loop(
     let declarations = tool_declarations(context.tools.as_deref());
     // Materialize the base prompt/tools into the transcript (P1-7) so the
     // request is built from transcript system messages, not a side channel.
-    let mut base_messages = context.messages.clone();
+    let AgentContext {
+        system_prompt,
+        messages: mut base_messages,
+        tools,
+    } = context;
     if !matches!(base_messages.first(), Some(AgentMessage::System { .. })) {
-        if let Some(initial) = initial_system_message(&context.system_prompt, &declarations) {
+        if let Some(initial) = initial_system_message(&system_prompt, &declarations) {
             base_messages.insert(0, initial);
         }
     }
     let initial_messages = declare_tool_changes(&base_messages, &declarations, &prompts);
     let mut new_messages: Vec<AgentMessage> = initial_messages.clone();
-    let mut current_context = AgentContext {
-        system_prompt: context.system_prompt.clone(),
-        messages: [&base_messages[..], &initial_messages[..]].concat(),
-        tools: context.tools.clone(),
-    };
 
     emit(AgentEvent::AgentStart).await;
     emit(AgentEvent::TurnStart).await;
@@ -1199,6 +1226,12 @@ pub async fn run_agent_loop(
         })
         .await;
     }
+    base_messages.extend(initial_messages);
+    let mut current_context = AgentContext {
+        system_prompt,
+        messages: base_messages,
+        tools,
+    };
 
     run_loop(
         &mut current_context,
@@ -1359,6 +1392,7 @@ async fn run_loop(
     // Set once a turn finished; the next iteration's preparation consumes it, so
     // `prepareNextTurn` only runs when another turn actually starts (TS #6879).
     let mut last_completed_turn: Option<AgentTurnContext> = None;
+    let mut has_completed_turn = false;
 
     let mut pending_messages: Vec<AgentMessage> =
         if let Some(get_steering) = &initial_config.get_steering_messages {
@@ -1372,23 +1406,28 @@ async fn run_loop(
 
         while has_more_tool_calls || !pending_messages.is_empty() {
             let mut prepared_messages: Vec<AgentMessage> = Vec::new();
-            if let Some(completed_turn) = last_completed_turn.take() {
+            if has_completed_turn {
                 // Preparation may replace the context, add messages for the next
                 // request, or retarget the model/thinking level (TS
                 // `prepareNextTurn`).
                 if let Some(prepare_next_turn) = &initial_config.prepare_next_turn {
-                    if let Some(update) = prepare_next_turn(completed_turn, signal.clone()).await {
-                        if let Some(ctx) = update.context {
-                            *current_context = ctx;
-                        }
-                        prepared_messages = update.messages.unwrap_or_default();
-                        if let Some(m) = update.model {
-                            config_model = m;
-                        }
-                        if let Some(tl) = update.thinking_level {
-                            // v0.87.1 maps `"off"` to `undefined` (no
-                            // reasoning parameter) rather than forwarding it.
-                            config_reasoning = if tl == "off" { None } else { Some(tl) };
+                    let completed_turn = last_completed_turn.take();
+                    if let Some(completed_turn) = completed_turn {
+                        if let Some(update) =
+                            prepare_next_turn(completed_turn, signal.clone()).await
+                        {
+                            if let Some(ctx) = update.context {
+                                *current_context = ctx;
+                            }
+                            prepared_messages = update.messages.unwrap_or_default();
+                            if let Some(m) = update.model {
+                                config_model = m;
+                            }
+                            if let Some(tl) = update.thinking_level {
+                                // v0.87.1 maps `"off"` to `undefined` (no
+                                // reasoning parameter) rather than forwarding it.
+                                config_reasoning = if tl == "off" { None } else { Some(tl) };
+                            }
                         }
                     }
                 }
@@ -1506,13 +1545,13 @@ async fn run_loop(
                 StopReason::Error | StopReason::Aborted => {
                     // TS: finishTurn also runs for hard exits, but its decision is
                     // ignored (error/aborted responses remain terminal).
-                    let completed_turn = AgentTurnContext {
-                        message: agent_msg.clone(),
-                        tool_results: Vec::new(),
-                        context: current_context.clone(),
-                        new_messages: new_messages.clone(),
-                    };
                     if let Some(finish_turn) = &initial_config.finish_turn {
+                        let completed_turn = AgentTurnContext {
+                            message: agent_msg.clone(),
+                            tool_results: Vec::new(),
+                            context: current_context.clone(),
+                            new_messages: new_messages.clone(),
+                        };
                         let _ = finish_turn(completed_turn, signal.clone()).await;
                     }
                     emit(AgentEvent::TurnEnd {
@@ -1568,17 +1607,30 @@ async fn run_loop(
                 Vec::new()
             };
 
-            let completed_turn = AgentTurnContext {
-                message: agent_msg.clone(),
-                tool_results: tool_results.clone(),
-                context: current_context.clone(),
-                new_messages: new_messages.clone(),
-            };
+            let need_finish_turn = initial_config.finish_turn.is_some();
+            let need_prepare_next_turn = initial_config.prepare_next_turn.is_some();
+            let mut completed_turn =
+                (need_finish_turn || need_prepare_next_turn).then(|| AgentTurnContext {
+                    message: agent_msg.clone(),
+                    tool_results: tool_results.clone(),
+                    context: current_context.clone(),
+                    new_messages: new_messages.clone(),
+                });
 
             // TS: finishTurn runs after assistant + tool results are finalized,
             // immediately before `turn_end`.
             let decision = if let Some(finish_turn) = &initial_config.finish_turn {
-                finish_turn(completed_turn.clone(), signal.clone()).await
+                if need_prepare_next_turn {
+                    if let Some(ctx) = completed_turn.as_ref() {
+                        finish_turn(ctx.clone(), signal.clone()).await
+                    } else {
+                        None
+                    }
+                } else if let Some(ctx) = completed_turn.take() {
+                    finish_turn(ctx, signal.clone()).await
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1598,7 +1650,12 @@ async fn run_loop(
             }
 
             // Consumed by the next iteration's preparation.
-            last_completed_turn = Some(completed_turn);
+            last_completed_turn = if need_prepare_next_turn {
+                completed_turn
+            } else {
+                None
+            };
+            has_completed_turn = true;
 
             explicit_continuation = decision == Some(AgentTurnDecision::Continue);
             pending_messages = if let Some(get_steering) = &initial_config.get_steering_messages {

@@ -499,6 +499,42 @@ impl Agent {
         self.state.read().await.clone()
     }
 
+    /// Borrow the shared state under the read lock without cloning it.
+    ///
+    /// Prefer this (or one of the field accessors below) over [`Agent::state`]
+    /// when only a few fields are needed: `state()` deep-clones every message.
+    pub async fn with_state<R>(&self, f: impl FnOnce(&AgentState) -> R) -> R {
+        let state = self.state.read().await;
+        f(&state)
+    }
+
+    /// Non-blocking variant of [`Agent::with_state`]; `None` while a writer
+    /// holds the lock.
+    #[must_use]
+    pub fn try_with_state<R>(&self, f: impl FnOnce(&AgentState) -> R) -> Option<R> {
+        self.state.try_read().ok().map(|state| f(&state))
+    }
+
+    /// Clone only the current model, skipping the message history.
+    pub async fn model(&self) -> Model {
+        self.with_state(|s| s.model.clone()).await
+    }
+
+    /// Clone only the current thinking level, skipping the message history.
+    pub async fn thinking_level(&self) -> ThinkingLevel {
+        self.with_state(|s| s.thinking_level.clone()).await
+    }
+
+    /// Clone only the current system prompt, skipping the message history.
+    pub async fn system_prompt(&self) -> String {
+        self.with_state(|s| s.system_prompt.clone()).await
+    }
+
+    /// Clone only the registered tool list.
+    pub async fn tools(&self) -> Vec<Arc<crate::types::DynTool>> {
+        self.with_state(|s| s.tools.clone()).await
+    }
+
     /// Snapshot of the agent state without awaiting, for callers that cannot
     /// be async (e.g. a predicate polled from a sync closure). Returns `None`
     /// while a writer holds the lock.
@@ -1760,16 +1796,16 @@ mod tests {
 
         // Test set_system_prompt
         agent.set_system_prompt("Test prompt".into()).await;
-        assert_eq!(agent.state().await.system_prompt, "Test prompt");
+        assert_eq!(agent.system_prompt().await, "Test prompt");
 
         // Test set_thinking_level
         agent.set_thinking_level("high".to_string()).await;
-        assert_eq!(agent.state().await.thinking_level, "high");
+        assert_eq!(agent.thinking_level().await, "high");
 
         // Test set_model
         let new_model = make_model();
         agent.set_model(new_model.clone()).await;
-        assert_eq!(agent.state().await.model.id, new_model.id);
+        assert_eq!(agent.model().await.id, new_model.id);
 
         // Test messages
         assert!(agent.messages().await.is_empty());

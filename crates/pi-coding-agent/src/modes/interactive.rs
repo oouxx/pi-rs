@@ -2421,7 +2421,7 @@ async fn enqueue_queued(
     } else {
         agent_handle.follow_up(message).await;
     }
-    if !agent_handle.state().await.is_streaming {
+    if !agent_handle.is_streaming().await {
         let _ = cmd_tx.send(AgentCmd::RunSettledContinuations);
     }
 }

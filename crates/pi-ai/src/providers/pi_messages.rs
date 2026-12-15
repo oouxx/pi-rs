@@ -702,12 +702,22 @@ pub fn stream_pi_messages(
     context: &Context,
     options: Option<&StreamOptions>,
 ) -> AssistantMessageEventStream {
-    let model = model.clone();
-    // v0.87.1 sends the (uncollapsed) `TranscriptContext` to pi-messages;
-    // the backend expects system messages in place, not a collapsed
-    // `systemPrompt` shorthand.
-    let context = context.clone();
-    let owned_options = options.cloned();
+    stream_pi_messages_common(model.clone(), context.clone(), options.cloned())
+}
+/// Owned-context variant used by the agent loop.
+#[must_use]
+pub fn stream_pi_messages_owned(
+    model: Model,
+    context: Context,
+    options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
+    stream_pi_messages_common(model, context, options)
+}
+fn stream_pi_messages_common(
+    model: Model,
+    context: Context,
+    owned_options: Option<StreamOptions>,
+) -> AssistantMessageEventStream {
     let api_key = owned_options
         .as_ref()
         .and_then(|o| o.api_key.clone())
@@ -795,13 +805,10 @@ async fn stream_pi_messages_inner(
     }
     // Normalize the shorthand `systemPrompt`/`tools` into a leading system
     // message and send only `{ messages }` (v0.87.1 `TranscriptContext`).
-    let transcript_messages = crate::utils::transcript::normalize_context(
+    let transcript_messages = crate::utils::transcript::normalize_context_typed(
         context.system_prompt.as_deref(),
         context.tools.as_deref(),
-        &serde_json::to_value(&context.messages)
-            .ok()
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default(),
+        &context.messages,
     );
     let payload = json!({
         "model": model.id,

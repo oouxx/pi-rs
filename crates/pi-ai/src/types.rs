@@ -984,41 +984,65 @@ pub struct Context {
 }
 
 impl Context {
-    /// Serialize the transcript messages to their JSON wire form for the
-    /// transcript replay helpers.
-    fn transcript_values(&self) -> Vec<serde_json::Value> {
-        serde_json::to_value(&self.messages)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-    }
-
     /// Effective system prompt after replaying every transcript system message
     /// (TS `getCurrentSystemPrompt(normalizeContext(context))`). With the
     /// `systemPrompt`/`tools` shorthand and no system messages this is the
     /// shorthand prompt.
     #[must_use]
     pub fn effective_system_prompt(&self) -> String {
-        let messages = self.transcript_values();
-        let transcript = crate::utils::transcript::normalize_context(
+        crate::utils::transcript::effective_system_prompt_typed(
             self.system_prompt.as_deref(),
             self.tools.as_deref(),
-            &messages,
-        );
-        crate::utils::transcript::get_current_system_prompt(&transcript)
+            &self.messages,
+        )
     }
 
     /// Effective tool set after replaying every transcript system message
     /// (TS `getCurrentTools(normalizeContext(context))`).
     #[must_use]
     pub fn effective_tools(&self) -> Vec<Tool> {
-        let messages = self.transcript_values();
-        let transcript = crate::utils::transcript::normalize_context(
+        crate::utils::transcript::effective_tools_typed(
             self.system_prompt.as_deref(),
             self.tools.as_deref(),
-            &messages,
+            &self.messages,
+        )
+    }
+
+    /// Consuming variant of [`Context::collapsed`]: avoids cloning messages
+    /// when the caller already owns the context (provider stream entry points).
+    #[must_use]
+    pub fn into_collapsed(self) -> Context {
+        if !self
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::System { .. }))
+        {
+            return self;
+        }
+        let prompt = crate::utils::transcript::effective_system_prompt_typed(
+            self.system_prompt.as_deref(),
+            self.tools.as_deref(),
+            &self.messages,
         );
-        crate::utils::transcript::get_current_tools(&transcript)
+        let tools = crate::utils::transcript::effective_tools_typed(
+            self.system_prompt.as_deref(),
+            self.tools.as_deref(),
+            &self.messages,
+        );
+        let messages = self
+            .messages
+            .into_iter()
+            .filter(|m| !matches!(m, Message::System { .. }))
+            .collect();
+        Context {
+            system_prompt: if prompt.is_empty() {
+                None
+            } else {
+                Some(prompt)
+            },
+            messages,
+            tools: if tools.is_empty() { None } else { Some(tools) },
+        }
     }
 
     /// Collapse transcript system messages into the leading `systemPrompt` and

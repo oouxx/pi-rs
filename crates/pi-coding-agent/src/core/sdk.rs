@@ -136,7 +136,7 @@ pub fn create_default_stream_fn(has_telemetry: bool) -> pi_agent_core::types::St
                 );
 
                 let event_stream =
-                    pi_agent_core::pi_ai::stream::stream(&model, &context, Some(stream_opts));
+                    pi_agent_core::pi_ai::stream::stream_owned(model, context, Some(stream_opts));
 
                 let boxed: StreamResponse = Box::new(event_stream);
 

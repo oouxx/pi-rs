@@ -388,16 +388,31 @@ pub(crate) fn load_entries_from_file(file_path: &Path) -> Vec<FileEntry> {
 
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if val.get("type").and_then(|v| v.as_str()) == Some("session") {
-                if let Ok(header) = serde_json::from_value::<SessionHeader>(val.clone()) {
+                if let Ok(header) = serde_json::from_value::<SessionHeader>(val) {
                     entries.push(FileEntry::Header(header));
                     continue;
                 }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                if let Ok(entry) = serde_json::from_value::<SessionEntry>(val) {
+                    entries.push(FileEntry::Entry(entry));
+                } else {
+                    let Ok(raw) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        continue;
+                    };
+                    entries.push(FileEntry::RawJson(raw));
+                }
+                continue;
             }
-            if let Ok(entry) = serde_json::from_value::<SessionEntry>(val.clone()) {
+            if let Ok(entry) = serde_json::from_value::<SessionEntry>(val) {
                 entries.push(FileEntry::Entry(entry));
             } else {
-                // Store as raw JSON for migration purposes (e.g. v1 format)
-                entries.push(FileEntry::RawJson(val));
+                // Store as raw JSON for migration purposes (e.g. v1 format).
+                let Ok(raw) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                entries.push(FileEntry::RawJson(raw));
             }
         }
     }
@@ -2722,7 +2737,16 @@ impl SessionManager {
         let filter_cwd = session_dir.is_some() && dir != default_dir;
         let resolved_cwd = config::resolve_path(cwd);
 
-        let mut sessions = list_sessions_from_dir(&dir);
+        let paths = tokio::task::spawn_blocking(move || {
+            if dir.exists() {
+                collect_session_jsonl_paths(&dir)
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+        .unwrap_or_default();
+        let mut sessions = list_session_infos_concurrent(paths, None, None).await;
         if filter_cwd {
             sessions.retain(|s| s.cwd == resolved_cwd);
         }
@@ -2735,30 +2759,31 @@ impl SessionManager {
             Some(d) => PathBuf::from(d),
             None => config::get_sessions_dir(),
         };
+        let custom = session_dir.is_some();
 
-        if session_dir.is_some() {
-            // Custom session dir: list files directly
-            return list_sessions_from_dir(&sessions_dir);
-        }
-
-        // Default: list all sessions from all subdirectories (matching TS behavior)
-        if !sessions_dir.exists() {
-            return Vec::new();
-        }
-
-        let mut all_sessions = Vec::new();
-        if let Ok(entries) = fs::read_dir(&sessions_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    let sessions = list_sessions_from_dir(&path);
-                    all_sessions.extend(sessions);
+        // Discover candidate files off the async runtime, then parse session
+        // info concurrently (matching TS `listAll`).
+        let paths = tokio::task::spawn_blocking(move || {
+            let mut paths = Vec::new();
+            if !sessions_dir.exists() {
+                return paths;
+            }
+            if custom {
+                paths = collect_session_jsonl_paths(&sessions_dir);
+            } else if let Ok(entries) = fs::read_dir(&sessions_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        paths.extend(collect_session_jsonl_paths(&path));
+                    }
                 }
             }
-        }
+            paths
+        })
+        .await
+        .unwrap_or_default();
 
-        all_sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
-        all_sessions
+        list_session_infos_concurrent(paths, None, None).await
     }
 
     /// Set the run prompt for this session. The run prompt is the user's
@@ -2797,28 +2822,6 @@ impl FileEntry {
     }
 }
 
-fn list_sessions_from_dir(dir: &Path) -> Vec<SessionInfo> {
-    if !dir.exists() {
-        return Vec::new();
-    }
-
-    let mut sessions = Vec::new();
-
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                if let Some(info) = build_session_info(&path) {
-                    sessions.push(info);
-                }
-            }
-        }
-    }
-
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
-    sessions
-}
-
 /// Progress callback for session list loading.
 pub type SessionListProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 
@@ -2832,11 +2835,12 @@ pub async fn list_sessions_concurrent(
     if !dir.exists() {
         return Vec::new();
     }
+    let paths = collect_session_jsonl_paths(dir);
+    list_session_infos_concurrent(paths, progress, concurrency).await
+}
 
-    let max_concurrency = concurrency.unwrap_or(10);
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency));
-
-    let mut paths: Vec<PathBuf> = Vec::new();
+fn collect_session_jsonl_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -2845,7 +2849,19 @@ pub async fn list_sessions_concurrent(
             }
         }
     }
+    paths
+}
 
+async fn list_session_infos_concurrent(
+    paths: Vec<PathBuf>,
+    progress: Option<SessionListProgressCallback>,
+    concurrency: Option<usize>,
+) -> Vec<SessionInfo> {
+    let max_concurrency = concurrency.unwrap_or(10);
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency));
     let total = paths.len();
     let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = Vec::new();
@@ -2915,27 +2931,58 @@ fn extract_text_content(message: &serde_json::Value) -> Option<String> {
 }
 
 fn build_session_info(file_path: &Path) -> Option<SessionInfo> {
-    let entries = load_entries_from_file(file_path);
+    let file = fs::File::open(file_path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
 
-    let header = entries.iter().find_map(|e| match e {
-        FileEntry::Header(h) => Some(h.clone()),
-        _ => None,
-    })?;
-
+    let mut header: Option<SessionHeader> = None;
     let mut message_count = 0usize;
     let mut first_message = String::new();
-    let mut all_messages = Vec::new();
+    let mut all_messages: Vec<String> = Vec::new();
     let mut last_activity_time: Option<DateTime<Utc>> = None;
     let mut name: Option<String> = None;
+    let mut line = String::new();
 
-    for entry in &entries {
-        if let FileEntry::Entry(e) = entry {
-            if let SessionEntry::Message {
+    // Stream line-by-line instead of materializing every entry: session
+    // listings only need the header, message count, text preview and the
+    // latest activity/name, and files can grow large.
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+
+        if header.is_none() {
+            if val.get("type").and_then(|v| v.as_str()) != Some("session") {
+                return None;
+            }
+            let Ok(h) = serde_json::from_value::<SessionHeader>(val) else {
+                return None;
+            };
+            if h.entry_type != "session" || h.id.is_empty() {
+                return None;
+            }
+            header = Some(h);
+            continue;
+        }
+
+        let Ok(entry) = serde_json::from_value::<SessionEntry>(val) else {
+            continue;
+        };
+        match entry {
+            SessionEntry::Message {
                 message, timestamp, ..
-            } = e
-            {
+            } => {
                 message_count += 1;
-                if let Ok(dt) = DateTime::parse_from_rfc3339(timestamp) {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&timestamp) {
                     let dt = dt.to_utc();
                     last_activity_time = Some(
                         last_activity_time
@@ -2947,7 +2994,7 @@ fn build_session_info(file_path: &Path) -> Option<SessionInfo> {
                 let role = message.get("role").and_then(|r| r.as_str());
                 let is_user_or_assistant = matches!(role, Some("user") | Some("assistant"));
 
-                if let Some(text) = extract_text_content(message) {
+                if let Some(text) = extract_text_content(&message) {
                     if is_user_or_assistant {
                         all_messages.push(text.clone());
                     }
@@ -2955,14 +3002,14 @@ fn build_session_info(file_path: &Path) -> Option<SessionInfo> {
                         first_message = text;
                     }
                 }
-            } else if let SessionEntry::SessionInfo {
+            }
+            SessionEntry::SessionInfo {
                 name: n, timestamp, ..
-            } = e
-            {
+            } => {
                 if n.is_some() {
-                    name = n.clone();
+                    name = n;
                 }
-                if let Ok(dt) = DateTime::parse_from_rfc3339(timestamp) {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&timestamp) {
                     let dt = dt.to_utc();
                     last_activity_time = Some(
                         last_activity_time
@@ -2971,13 +3018,14 @@ fn build_session_info(file_path: &Path) -> Option<SessionInfo> {
                     );
                 }
             }
+            _ => {}
         }
     }
 
+    let header = header?;
     let created = DateTime::parse_from_rfc3339(&header.timestamp)
         .map(|dt| dt.to_utc())
         .ok()?;
-
     let modified = last_activity_time.unwrap_or(created);
 
     Some(SessionInfo {
@@ -4063,5 +4111,58 @@ mod tests {
 
         // Clean up
         std::fs::remove_file(&file_path).ok();
+    }
+
+    #[tokio::test]
+    async fn test_list_all_streams_session_info_and_skips_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.jsonl");
+        let bad = dir.path().join("bad.jsonl");
+        let mut f = fs::File::create(&good).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "session", "version": 3, "id": "s1",
+                "timestamp": "2024-01-01T00:00:00Z", "cwd": "/tmp"
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "message", "id": "m1", "parentId": null,
+                "timestamp": "2024-01-01T00:00:01Z",
+                "message": {"role": "user", "content": "hello"}
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "session_info", "id": "i1", "parentId": "m1",
+                "timestamp": "2024-01-01T00:00:02Z", "name": "named"
+            })
+        )
+        .unwrap();
+        drop(f);
+        // Not a session header: streaming parser must reject it.
+        let mut b = fs::File::create(&bad).unwrap();
+        writeln!(
+            b,
+            "{}",
+            serde_json::json!({"type": "message", "id": "x", "timestamp": "2024-01-01T00:00:00Z"})
+        )
+        .unwrap();
+        drop(b);
+
+        let sessions = SessionManager::list_all(Some(dir.path().to_str().unwrap())).await;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "s1");
+        assert_eq!(sessions[0].name.as_deref(), Some("named"));
+        assert_eq!(sessions[0].message_count, 1);
+        assert_eq!(sessions[0].first_message, "hello");
     }
 }

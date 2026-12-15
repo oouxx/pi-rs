@@ -461,7 +461,13 @@ pub trait HookHandler: Send + Sync {
     /// 消息开始时触发。
     async fn on_message_start(&self, _message: &Value, _ctx: Option<&crate::ExtensionContext>) {}
 
-    /// 消息更新时触发。
+    /// 是否处理流式 `message_update`（每个 delta 都会触发）。实现
+    /// `on_message_update` 的扩展必须覆写为 `true`；否则宿主会跳过每 token
+    /// 的 JSON 序列化与派发。
+    fn wants_message_update(&self) -> bool {
+        false
+    }
+
     /// 消息更新时触发。`assistant_message_event` 是流式 delta 事件
     /// （匹配 TS `message_update` 事件的 assistantMessageEvent 字段）。
     async fn on_message_update(
@@ -847,6 +853,12 @@ impl HookRunner {
         self.handlers.len()
     }
 
+    /// Whether any registered handler opts into per-delta `message_update`.
+    #[must_use]
+    pub fn has_message_update_handlers(&self) -> bool {
+        self.handlers.iter().any(|h| h.wants_message_update())
+    }
+
     /// Access handlers (for tool/command/shortcut collection).
     #[must_use]
     pub fn handlers(&self) -> &[Box<dyn HookHandler>] {
@@ -1060,9 +1072,13 @@ impl HookRunner {
         assistant_message_event: &Value,
         ctx: Option<&crate::ExtensionContext>,
     ) {
+        if !self.has_message_update_handlers() {
+            return;
+        }
         let futures: Vec<_> = self
             .handlers
             .iter()
+            .filter(|h| h.wants_message_update())
             .map(|h| h.on_message_update(message, assistant_message_event, ctx))
             .collect();
         futures::future::join_all(futures).await;

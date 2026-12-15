@@ -55,6 +55,8 @@
 | 工具输出截断 | fallback：未展开时前 10 行 + `... (N more lines, ctrl+o to expand)`（`FALLBACK_PREVIEW_LINES`=10），展开时全部 | `FALLBACK_PREVIEW_LINES`=10 + 同款提示（muted 文案 + dim 键名），Ctrl+O 展开 | 是 | |
 | 工具执行 | 无审批门：`beforeToolCall` 仅用于扩展 dispatch，工具调用直接执行 | 无审批门：approval_hook 不安装，工具调用直接执行 | 是 | 无审批门（见 DEVIATIONS.md） |
 | 滚动 | ScrollView scrollBy/scrollTo + `tui.altScreen.top/bottom` = `home`/`end`；plain `g`/`G` 是普通字符（编辑器插入） | `ScrollUp/ScrollDown/ScrollToBottom` + 空输入时 `Home`/`End` 滚到顶/底；`g`/`G` 始终插入（曾误加 `gg`/`G` 滚动，吞掉首个 `g`，已移除） | 是 | 修复见 PORTING_MISTAKES（pi-tui `gg`/`G`） |
+| 流式输出 + 手动滚动 | 追加/流式增长不改变 `followingEnd`；不跟随时 `scrollTop` 保持锚点（内容只向下增长），查看历史不受流式输出影响 | 追加消息/流式 delta 不修改 `auto_scroll`；手动滚动后 `scroll_offset` 锚定内容行（见 PORTING_MISTAKES #40） | 是 | |
+| 跳回最新指示器 | 不跟随时在转录最后一行居中显示 ` ↓ Jump to latest message · End `（`selectedBg` 背景 + `text` 前景，超宽裁剪）；点击标签 `scrollToBottom`，点击旁侧仍进入选择 | 不跟随时在 body 最后一行居中绘制同款标签（`selected_bg` + `text`），`scroll_to_end_rect` 记录点击热区；命中点击恢复跟随，未命中走原有选区逻辑 | 是 | |
 | 鼠标拖选复制 | `handleSelectionMouseEvent` release：`copyOnSelect` 时 `copySelectionToClipboard()` | `handle_mouse` release → `Cmd::CopySelection(text)`，宿主写系统剪贴板 | 是 | 成功/失败用 system 消息而非 flash（见 DEVIATIONS.md） |
 | 选区高亮 | `applySelectionHighlight`（`\x1b[7m`，每个 SGR `m` 后重发） | `apply_selection_highlight` 对选中 cell 加 `Modifier::REVERSED` | 是 | |
 | 双击选词 | `getWordSelection`：`Intl.Segmenter` word 粒度 + `/`/`-` 连词合并 | `word_range`：UAX #29 word bounds + `/`/`-` joiner | 是（有意偏差） | CJK 无词典分词（见 DEVIATIONS.md） |

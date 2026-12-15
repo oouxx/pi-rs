@@ -9,6 +9,7 @@
 //! context usage left and the model right-aligned. Colors come from the
 //! TS built-in dark theme (see [`crate::theme`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -395,6 +396,9 @@ pub struct ToolCall {
     /// 工具结果的 `details`（结构化，如 subagent 的 `mode`/`results`）。
     /// 自定义渲染（[`CustomToolRenderFn`]）拿它来画折叠/展开视图。
     pub details: Option<serde_json::Value>,
+    /// Internal revision bumped by every model-side mutation of this row;
+    /// invalidates the cached tool layout (height / wrapped bash preview).
+    revision: u64,
 }
 
 /// 扩展工具自定义渲染的输入（对齐 TS
@@ -958,6 +962,11 @@ pub struct Model {
     pub screen_lines: Vec<String>,
     /// 扩展工具自定义渲染（宿主注册；`None` = 全部走内置 renderer）。
     custom_tool_render: Option<CustomToolRenderFn>,
+    // ── 渲染缓存（性能：流式输出 + 向上滚动时避免每帧重算整份转录）──────
+    /// Cached derived layout per tool block id (height + wrapped bash rows).
+    tool_layout_cache: HashMap<u64, (ToolLayoutKey, Arc<ToolLayoutData>)>,
+    /// Jump-to-latest indicator hit rect from the last render (screen cells).
+    pub scroll_to_end_rect: Option<Rect>,
 }
 
 /// 重试倒计时状态（TS RetryStatusIndicator）：`esc_aborts` 仅在 agent 自动
@@ -1027,6 +1036,8 @@ impl Model {
             content_height: 0,
             screen_lines: Vec::new(),
             custom_tool_render: None,
+            tool_layout_cache: HashMap::new(),
+            scroll_to_end_rect: None,
         }
     }
 
@@ -1037,8 +1048,12 @@ impl Model {
         id
     }
 
-    /// Push a new message, allocating a stable block id and re-attaching
-    /// auto-scroll.
+    /// Push a new message, allocating a stable block id.
+    ///
+    /// Adding content never changes follow state: if the user scrolled up,
+    /// new messages (including the next assistant row of a streaming run)
+    /// must not yank the viewport back to the bottom (TS ScrollView keeps
+    /// `followingEnd` independent of child updates).
     pub fn push_message(&mut self, role: impl Into<String>, text: impl Into<String>) {
         let id = self.alloc_block_id();
         self.messages.push(Message::new(
@@ -1048,7 +1063,6 @@ impl Model {
             self.width as usize,
             &self.theme,
         ));
-        self.auto_scroll = true;
     }
 
     pub fn add_tool_call(&mut self, call_id: &str, name: &str, args: &str) {
@@ -1064,6 +1078,7 @@ impl Model {
             started_at: Some(std::time::Instant::now()),
             ended_at: None,
             details: None,
+            revision: 0,
         });
     }
 
@@ -1076,12 +1091,14 @@ impl Model {
             .find(|t| t.call_id == call_id)
         {
             tool.details = details;
+            tool.revision = tool.revision.wrapping_add(1);
         }
     }
 
     /// 注册扩展工具的自定义渲染回调（宿主启动/切会话时调用）。
     pub fn set_custom_tool_render(&mut self, render: Option<CustomToolRenderFn>) {
         self.custom_tool_render = render;
+        self.tool_layout_cache.clear();
     }
 
     pub fn update_tool_call(&mut self, call_id: &str, state: ToolCallState) {
@@ -1092,6 +1109,7 @@ impl Model {
             .find(|t| t.call_id == call_id)
         {
             tool.state = state;
+            tool.revision = tool.revision.wrapping_add(1);
         }
     }
 
@@ -1109,6 +1127,7 @@ impl Model {
             .find(|t| t.call_id == call_id)
         {
             tool.output = sanitize_output_text(text);
+            tool.revision = tool.revision.wrapping_add(1);
         }
     }
 
@@ -1120,6 +1139,7 @@ impl Model {
     pub fn hydrate_transcript(&mut self, items: &[TranscriptItem]) {
         self.messages.clear();
         self.active_tools.clear();
+        self.tool_layout_cache.clear();
         self.next_block_id = 0;
         for item in items {
             match item {
@@ -1173,6 +1193,7 @@ impl Model {
                         tool.output = sanitize_output_text(output);
                         tool.truncation = truncation.clone();
                         tool.details = details.clone();
+                        tool.revision = tool.revision.wrapping_add(1);
                     }
                 }
             }
@@ -1230,6 +1251,19 @@ impl Model {
         }
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                // TS `handleScrollToEndIndicatorMouseEvent`: clicking the
+                // jump-to-latest label re-engages follow-end instead of
+                // starting a text selection.
+                if let Some(rect) = self.scroll_to_end_rect {
+                    if event.column >= rect.x
+                        && event.column < rect.x.saturating_add(rect.width)
+                        && event.row >= rect.y
+                        && event.row < rect.y.saturating_add(rect.height)
+                    {
+                        self.auto_scroll = true;
+                        return Vec::new();
+                    }
+                }
                 self.selection_press(event);
                 Vec::new()
             }
@@ -1830,6 +1864,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Cmd> {
                 .find(|t| t.call_id == call_id)
             {
                 t.ended_at = Some(std::time::Instant::now());
+                t.revision = t.revision.wrapping_add(1);
             }
             vec![]
         }
@@ -1969,6 +2004,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Cmd> {
                 m.md.set_theme(&model.theme);
                 m.thinking_md.set_theme(&model.theme);
             }
+            model.tool_layout_cache.clear();
             vec![]
         }
         Msg::SetEditorText(text) => {
@@ -1995,12 +2031,14 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Cmd> {
                 .find(|t| t.call_id == call_id)
             {
                 t.truncation = truncation;
+                t.revision = t.revision.wrapping_add(1);
             }
             vec![]
         }
         Msg::ClearScreen => {
             model.messages.clear();
             model.active_tools.clear();
+            model.tool_layout_cache.clear();
             model.scroll_offset = 0;
             vec![]
         }
@@ -2429,6 +2467,7 @@ fn slash_completion_items(commands: &[CompletionCommand], query: &str) -> Vec<Co
 pub fn view(model: &mut Model, frame: &mut Frame) {
     let area = frame.area();
     let t = model.theme.clone();
+    model.scroll_to_end_rect = None;
     // ratatui 0.29 的 `Terminal` 每帧不重置当前 buffer：diff 渲染只重绘
     // 变化的 cell，未重绘的 cell 会保留两个帧前写入的内容。正文/工具块/
     // dock 的行高变化或 Span 被裁剪后，被空出的行必须显式清除，否则旧
@@ -2770,14 +2809,47 @@ fn render_status(model: &Model, frame: &mut Frame, area: Rect, t: &Theme) {
 // Body — transcript with TS-style message boxes
 // ============================================================================
 
+/// Cache key for one tool block's derived layout. A cached entry is reused
+/// only while the tool revision, wrap width, expansion mode, cwd and theme
+/// name all match (all inputs that can change the wrapped height/preview).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolLayoutKey {
+    revision: u64,
+    wrap_w: usize,
+    expanded: bool,
+    cwd: String,
+    theme_name: &'static str,
+}
+
+/// Pre-wrapped bash output rows for the current expansion mode.
+#[derive(Debug)]
+struct BashLayout {
+    /// Rows to render: the tail 5 when collapsed, all rows when expanded.
+    rows: Arc<Vec<String>>,
+    skipped: usize,
+    empty: bool,
+}
+
+/// Cached derived layout of one tool block (computed once per change instead
+/// of re-wrapping every tool output on every frame).
+#[derive(Debug)]
+struct ToolLayoutData {
+    height: u16,
+    bash: Option<BashLayout>,
+}
+
 /// One transcript block (message or tool call). Built by [`render_body`]
 /// and consumed by the flat layout + render loop (no folding — TS
 /// original renders every block in full).
 struct BlockView {
     role: &'static str,
-    md_lines: Vec<Line<'static>>,
+    md_lines: Arc<Vec<Line<'static>>>,
     /// Plain text lines for system notices (rendered muted, no markdown).
     plain_lines: Vec<String>,
+    /// Stable block id for tool rows (cache lookup).
+    tool_id: u64,
+    /// Tool mutation revision at build time (cache key).
+    tool_revision: u64,
     tool_name: String,
     tool_args: String,
     /// Session cwd — the read/grep/edit renderers display paths shortened
@@ -2791,7 +2863,7 @@ struct BlockView {
     tool_ended_at: Option<std::time::Instant>,
     /// Assistant thinking content (TS `thinking` blocks) — rendered in
     /// `thinkingText` italic below the text.
-    thinking_lines: Vec<Line<'static>>,
+    thinking_lines: Arc<Vec<Line<'static>>>,
     /// Terminal stop reason of an assistant message (TS post-content
     /// notices: truncated/aborted/error).
     stop_reason: Option<StopReason>,
@@ -2799,6 +2871,8 @@ struct BlockView {
     /// 扩展自定义渲染（已按当前宽度/展开态渲染好；`Some` 时走
     /// [`ToolRenderer::Custom`]）。
     custom: Option<CustomToolLines>,
+    /// Cached derived layout for tool rows (height / wrapped bash preview).
+    tool_layout: Option<Arc<ToolLayoutData>>,
 }
 
 /// Startup header lines (TS `builtInHeader` ExpandableText): the logo
@@ -2934,8 +3008,10 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
     if model.show_header {
         blocks.push(BlockView {
             role: "header",
-            md_lines: header_lines(model.tool_output_expanded, t),
+            md_lines: Arc::new(header_lines(model.tool_output_expanded, t)),
             plain_lines: Vec::new(),
+            tool_id: 0,
+            tool_revision: 0,
             tool_name: String::new(),
             tool_args: String::new(),
             cwd: String::new(),
@@ -2944,10 +3020,11 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
             tool_truncation: None,
             tool_started_at: None,
             tool_ended_at: None,
-            thinking_lines: Vec::new(),
+            thinking_lines: Arc::new(Vec::new()),
             stop_reason: None,
             error_message: None,
             custom: None,
+            tool_layout: None,
         });
     }
     // Tools and messages share one block-id sequence (allocated in event
@@ -2973,8 +3050,10 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
             tool.id,
             BlockView {
                 role: "tool",
-                md_lines: Vec::new(),
+                md_lines: Arc::new(Vec::new()),
                 plain_lines: Vec::new(),
+                tool_id: tool.id,
+                tool_revision: tool.revision,
                 tool_name: tool.name.clone(),
                 tool_args: tool.args.clone(),
                 cwd: model.cwd.clone(),
@@ -2983,15 +3062,16 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
                 tool_truncation: tool.truncation.clone(),
                 tool_started_at: tool.started_at,
                 tool_ended_at: tool.ended_at,
-                thinking_lines: Vec::new(),
+                thinking_lines: Arc::new(Vec::new()),
                 stop_reason: None,
                 error_message: None,
                 custom,
+                tool_layout: None,
             },
         ));
     }
     for msg in &mut model.messages {
-        let lines = msg.md.render(wrap_w).to_vec();
+        let lines = msg.md.render_shared(wrap_w);
         let role = if msg.role == "user" {
             "user"
         } else if msg.role == "system" {
@@ -3000,9 +3080,9 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
             "assistant"
         };
         let thinking_lines = if role == "assistant" && !msg.thinking.is_empty() {
-            msg.thinking_md.render(wrap_w).to_vec()
+            msg.thinking_md.render_shared(wrap_w)
         } else {
-            Vec::new()
+            Arc::new(Vec::new())
         };
         pending.push((
             msg.id,
@@ -3014,6 +3094,8 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
                 } else {
                     Vec::new()
                 },
+                tool_id: 0,
+                tool_revision: 0,
                 tool_name: String::new(),
                 tool_args: String::new(),
                 cwd: String::new(),
@@ -3026,6 +3108,7 @@ fn build_blocks(model: &mut Model, wrap_w: usize, t: &Theme) -> Vec<BlockView> {
                 stop_reason: msg.stop_reason,
                 error_message: msg.error_message.clone(),
                 custom: None,
+                tool_layout: None,
             },
         ));
     }
@@ -3063,16 +3146,120 @@ fn block_gaps(blocks: &[BlockView]) -> (Vec<u16>, Vec<u16>) {
     (gaps, leads)
 }
 
+/// Cache key for a tool row under the current layout parameters.
+fn tool_layout_key(model: &Model, b: &BlockView, expanded: bool, wrap_w: usize) -> ToolLayoutKey {
+    ToolLayoutKey {
+        revision: b.tool_revision,
+        wrap_w,
+        expanded,
+        cwd: b.cwd.clone(),
+        theme_name: model.theme.name,
+    }
+}
+
+/// Compute one tool block's derived layout (height + wrapped bash rows).
+fn compute_tool_layout(b: &BlockView, expanded: bool, wrap_w: usize, t: &Theme) -> ToolLayoutData {
+    if tool_renderer(b) == ToolRenderer::Bash {
+        let visual = visual_lines(&bash_display_text(b), wrap_w);
+        let empty = visual.is_empty();
+        let (shown, skipped) = if expanded || visual.len() <= BASH_PREVIEW_LINES {
+            (visual.len(), 0)
+        } else {
+            (
+                BASH_PREVIEW_LINES,
+                visual.len().saturating_sub(BASH_PREVIEW_LINES),
+            )
+        };
+        let start = visual.len().saturating_sub(shown);
+        let rows: Vec<String> = visual.into_iter().skip(start).collect();
+        let warns = bash_warning_rows(b);
+        let out_rows = if empty {
+            0
+        } else {
+            1 + u16::from(skipped > 0) + shown as u16
+        };
+        let height = BOX_PAD_Y
+            + title_rows(&bash_title_line(b, t), wrap_w)
+            + out_rows
+            + warns
+            + 1
+            + 1
+            + BOX_PAD_Y;
+        ToolLayoutData {
+            height,
+            bash: Some(BashLayout {
+                rows: Arc::new(rows),
+                skipped,
+                empty,
+            }),
+        }
+    } else {
+        ToolLayoutData {
+            height: block_height(b, expanded, wrap_w, t),
+            bash: None,
+        }
+    }
+}
+
+/// Height of one block, using the per-tool derived layout cache for tool
+/// rows. Custom-rendered rows are re-evaluated every frame (their callback
+/// result may depend on host state) and bypass the cache.
+fn block_height_cached(
+    model: &mut Model,
+    b: &mut BlockView,
+    expanded: bool,
+    wrap_w: usize,
+    t: &Theme,
+) -> u16 {
+    if b.role != "tool" {
+        return block_height(b, expanded, wrap_w, t);
+    }
+    if let Some(layout) = b.tool_layout.as_ref() {
+        return layout.height;
+    }
+    if b.custom.is_some() {
+        return block_height(b, expanded, wrap_w, t);
+    }
+    let key = tool_layout_key(model, b, expanded, wrap_w);
+    if let Some((cached_key, data)) = model.tool_layout_cache.get(&b.tool_id) {
+        if *cached_key == key {
+            let data = Arc::clone(data);
+            let height = data.height;
+            b.tool_layout = Some(data);
+            return height;
+        }
+    }
+    let data = Arc::new(compute_tool_layout(b, expanded, wrap_w, t));
+    let height = data.height;
+    model
+        .tool_layout_cache
+        .insert(b.tool_id, (key, Arc::clone(&data)));
+    b.tool_layout = Some(data);
+    height
+}
+
+/// Resolve heights for every block, filling the tool layout cache as needed.
+fn block_heights_cached(
+    model: &mut Model,
+    blocks: &mut [BlockView],
+    expanded: bool,
+    wrap_w: usize,
+    t: &Theme,
+) -> Vec<u16> {
+    let mut heights = Vec::with_capacity(blocks.len());
+    for b in blocks.iter_mut() {
+        heights.push(block_height_cached(model, b, expanded, wrap_w, t));
+    }
+    heights
+}
+
 fn render_body(model: &mut Model, frame: &mut Buffer, area: Rect, t: &Theme) {
     let wrap_w = (area.width as usize)
         .saturating_sub((BOX_PAD_X * 2 + 2) as usize)
         .max(10);
-    let blocks = build_blocks(model, wrap_w, t);
+    let mut blocks = build_blocks(model, wrap_w, t);
     let expanded = model.tool_output_expanded;
-    let heights: Vec<u16> = blocks
-        .iter()
-        .map(|b| block_height(b, expanded, wrap_w, t))
-        .collect();
+    let heights = block_heights_cached(model, &mut blocks, expanded, wrap_w, t);
     let (gaps, leads) = block_gaps(&blocks);
 
     // TS ScrollView semantics: `scroll_offset` is the viewport-top offset in
@@ -3134,6 +3321,46 @@ fn render_body(model: &mut Model, frame: &mut Buffer, area: Rect, t: &Theme) {
             ),
         );
     }
+
+    // TS `compositeScrollToEndIndicator`: while scrolled away from the end,
+    // overlay a centered jump-to-latest label on the transcript's last row.
+    if !model.auto_scroll && max_scroll > 0 {
+        render_scroll_to_end_indicator(model, frame, area, t);
+    }
+}
+
+/// Label shown at the bottom of the transcript while scrolled away from the
+/// latest content (TS `tui-renderer.ts` `scrollToEndIndicator`).
+const SCROLL_TO_END_LABEL: &str = " ↓ Jump to latest message · End ";
+
+/// Draw the jump-to-latest indicator centered on the transcript's last row
+/// and record its hit rect for mouse clicks (TS `compositeScrollToEndIndicator`).
+fn render_scroll_to_end_indicator(model: &mut Model, buf: &mut Buffer, area: Rect, t: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        model.scroll_to_end_rect = None;
+        return;
+    }
+    let row = area.y + area.height - 1;
+    // TS: truncate to the clip width first, then center the visible label.
+    let label = truncate_to_width_suffix(SCROLL_TO_END_LABEL, area.width as usize, "");
+    let label_width = visible_width(&label);
+    if label_width == 0 {
+        model.scroll_to_end_rect = None;
+        return;
+    }
+    let column = area.x + ((area.width as usize).saturating_sub(label_width) / 2) as u16;
+    // No scrollbar in pi-tui: the available width runs to the clip's right edge.
+    let available = area.right().saturating_sub(column) as usize;
+    let text = truncate_to_width_suffix(&label, available, "");
+    let text_width = visible_width(&text);
+    if text_width == 0 {
+        model.scroll_to_end_rect = None;
+        return;
+    }
+    let style = Style::new().bg(t.selected_bg).fg(t.text);
+    let rect = Rect::new(column, row, text_width as u16, 1);
+    Paragraph::new(Line::from(Span::styled(text, style))).render(rect, buf);
+    model.scroll_to_end_rect = Some(rect);
 }
 
 /// Render the transcript blocks top-down starting at `start_y` (content row
@@ -3153,6 +3380,8 @@ fn render_blocks(
     expanded: bool,
     wrap_w: usize,
 ) {
+    let area_top = area.top() as i32;
+    let area_bottom = area.bottom() as i32;
     let mut ly = start_y;
     for (idx, item) in blocks.iter().enumerate() {
         let h = (heights[idx] + gaps[idx] + leads[idx]) as i32;
@@ -3162,12 +3391,18 @@ fn render_blocks(
         // Render at the block's top offset by its leading gap (the TS blank
         // at the assistant->user turn boundary).
         let render_y = ly + leads[idx] as i32;
-        match item.role {
-            "tool" => _ = render_tool_block(frame, area, item, expanded, t, render_y, wrap_w),
-            "user" => _ = render_user_block(frame, area, item, t, render_y),
-            "system" => _ = render_system_block(frame, area, item, t, render_y),
-            "header" => _ = render_header_block(frame, area, item, render_y),
-            _ => _ = render_assistant_block(frame, area, item, t, render_y),
+        let block_bottom = render_y + heights[idx] as i32;
+        // Off-screen blocks are skipped entirely: while scrolled up, the
+        // streaming tail (and big tool outputs) cost no wrapping or span
+        // construction at all.
+        if block_bottom > area_top && render_y < area_bottom {
+            match item.role {
+                "tool" => _ = render_tool_block(frame, area, item, expanded, t, render_y, wrap_w),
+                "user" => _ = render_user_block(frame, area, item, t, render_y),
+                "system" => _ = render_system_block(frame, area, item, t, render_y),
+                "header" => _ = render_header_block(frame, area, item, render_y),
+                _ => _ = render_assistant_block(frame, area, item, t, render_y),
+            }
         }
         ly += h;
     }
@@ -3186,11 +3421,8 @@ fn transcript_content_lines(model: &mut Model) -> Vec<String> {
         .saturating_sub((BOX_PAD_X * 2 + 2) as usize)
         .max(10);
     let expanded = model.tool_output_expanded;
-    let blocks = build_blocks(model, wrap_w, &t);
-    let heights: Vec<u16> = blocks
-        .iter()
-        .map(|b| block_height(b, expanded, wrap_w, &t))
-        .collect();
+    let mut blocks = build_blocks(model, wrap_w, &t);
+    let heights = block_heights_cached(model, &mut blocks, expanded, wrap_w, &t);
     let (gaps, leads) = block_gaps(&blocks);
     let total_h: u16 = heights
         .iter()
@@ -3828,7 +4060,7 @@ fn render_boxed_row(
 /// Startup header block (TS `builtInHeader`): logo + keybinding hints,
 /// rendered at the top of the transcript.
 fn render_header_block(frame: &mut Buffer, area: Rect, item: &BlockView, mut ly: i32) -> i32 {
-    for line in &item.md_lines {
+    for line in item.md_lines.iter() {
         render_body_row(frame, area, ly, Paragraph::new(line.clone()));
         ly += 1;
     }
@@ -3982,11 +4214,30 @@ fn render_bash_tool_block(
     ly += render_wrapped_title(frame, area, ly, bg, &title, wrap_w);
     // Blank line, then the output — only when the trimmed output is
     // non-empty (TS renderResult prepends a newline inside the output Text).
-    let output = bash_display_text(item);
-    if !output.is_empty() {
+    // Rows come from the cached layout when available so a visible bash box
+    // does not re-wrap its entire output on every frame.
+    let (rows, skipped, empty) = match item.tool_layout.as_ref().and_then(|l| l.bash.as_ref()) {
+        Some(bash) => (Arc::clone(&bash.rows), bash.skipped, bash.empty),
+        None => {
+            let output = bash_display_text(item);
+            let empty = output.is_empty();
+            let visual = visual_lines(&output, wrap_w);
+            let (shown, skipped) = if expanded || visual.len() <= BASH_PREVIEW_LINES {
+                (visual.len(), 0)
+            } else {
+                (
+                    BASH_PREVIEW_LINES,
+                    visual.len().saturating_sub(BASH_PREVIEW_LINES),
+                )
+            };
+            let start = visual.len().saturating_sub(shown);
+            let rows: Vec<String> = visual.into_iter().skip(start).collect();
+            (Arc::new(rows), skipped, empty)
+        }
+    };
+    if !empty {
         render_boxed_row(frame, area, ly, bg, vec![]);
         ly += 1;
-        let (shown, skipped) = bash_preview(item, wrap_w, expanded);
         if skipped > 0 {
             // Leading hint (TS: `["", hint, ...tail]`).
             render_boxed_row(
@@ -4005,15 +4256,13 @@ fn render_bash_tool_block(
             );
             ly += 1;
         }
-        let visual = visual_lines(&output, wrap_w);
-        let start = visual.len() - shown;
-        for line in visual.into_iter().skip(start) {
+        for line in rows.iter() {
             render_boxed_row(
                 frame,
                 area,
                 ly,
                 bg,
-                vec![Span::styled(line, Style::new().fg(t.tool_output))],
+                vec![Span::styled(line.clone(), Style::new().fg(t.tool_output))],
             );
             ly += 1;
         }
@@ -4708,7 +4957,7 @@ fn render_user_block(
     let bg = t.user_message_bg;
     render_bg_row(frame, area, ly, bg);
     ly += 1;
-    for line in &item.md_lines {
+    for line in item.md_lines.iter() {
         let mut l = Line::raw(" ".repeat(BOX_PAD_X as usize));
         l.spans.extend(line.spans.clone());
         render_body_row(
@@ -4743,7 +4992,7 @@ fn render_assistant_block(
     if !item.thinking_lines.is_empty() {
         render_body_row(frame, area, ly, Paragraph::new(Line::raw("")));
         ly += 1;
-        for line in &item.thinking_lines {
+        for line in item.thinking_lines.iter() {
             let mut l = Line::raw("");
             l.spans.extend(line.spans.iter().map(|s| {
                 Span::styled(
@@ -4758,7 +5007,7 @@ fn render_assistant_block(
         render_body_row(frame, area, ly, Paragraph::new(Line::raw("")));
         ly += 1;
     }
-    for line in &item.md_lines {
+    for line in item.md_lines.iter() {
         render_body_row(frame, area, ly, Paragraph::new(line.clone()));
         ly += 1;
     }
@@ -9094,6 +9343,206 @@ mod tests {
         assert!(model.auto_scroll, "End re-engages follow");
     }
 
+    /// 流式输出期间用户向上滚动：后续 delta 与新消息都不能把视口拽回
+    /// 底部；可见内容（早先的转录行）保持不变，直到用户主动回到底部。
+    #[test]
+    fn streaming_while_scrolled_up_keeps_viewport_anchored() {
+        let mut model = Model::new(60, 12);
+        model.show_header = false;
+        for i in 0..30 {
+            update(
+                &mut model,
+                Msg::NewMessage("assistant".into(), format!("line-{i:02}")),
+            );
+        }
+        update(
+            &mut model,
+            Msg::NewMessage("assistant".into(), String::new()),
+        );
+        update(&mut model, Msg::StreamText("streaming tail ".into()));
+        let _ = render_text(&mut model, 60, 12);
+        assert!(model.auto_scroll);
+
+        update(&mut model, Msg::ScrollUp(100));
+        let before = render_text(&mut model, 60, 12);
+        assert!(!model.auto_scroll, "scrolling up stops following");
+        let offset = model.scroll_offset;
+        assert!(before.contains("line-00"), "top of transcript visible");
+
+        // Streaming deltas keep arriving while the user reads earlier content.
+        for i in 0..5 {
+            update(
+                &mut model,
+                Msg::StreamText(format!("delta-{i} more streaming words ")),
+            );
+        }
+        let after = render_text(&mut model, 60, 12);
+        assert!(!model.auto_scroll, "streaming deltas keep manual scroll");
+        assert_eq!(model.scroll_offset, offset, "anchor row does not move");
+        assert_eq!(before, after, "off-screen streaming leaves viewport stable");
+
+        // A later assistant row (e.g. after a tool call in the same run) is
+        // new content too; it must not re-attach auto-scroll either.
+        update(
+            &mut model,
+            Msg::NewMessage("assistant".into(), "next message".into()),
+        );
+        let after_new_message = render_text(&mut model, 60, 12);
+        assert!(!model.auto_scroll, "new message does not yank viewport");
+        assert_eq!(model.scroll_offset, offset, "anchor survives new content");
+        assert!(after_new_message.contains("line-00"));
+        assert!(!after_new_message.contains("line-29"));
+    }
+
+    /// 向上滚动时在正文最后一行显示 TS 同款 "Jump to latest message" 指示
+    /// （selectedBg + text 配色）；点指示器恢复跟随，点旁边仍进入选择。
+    #[test]
+    fn jump_to_latest_indicator_click_reengages_follow() {
+        let mut model = Model::new(60, 12);
+        model.show_header = false;
+        for i in 0..30 {
+            update(
+                &mut model,
+                Msg::NewMessage("assistant".into(), format!("line-{i:02}")),
+            );
+        }
+        let following = render_text(&mut model, 60, 12);
+        assert!(!following.contains("Jump to latest message"));
+        assert!(model.scroll_to_end_rect.is_none());
+
+        update(&mut model, Msg::ScrollUp(5));
+        let scrolled = render_text(&mut model, 60, 12);
+        assert!(
+            scrolled.contains("↓ Jump to latest message · End"),
+            "indicator shown while scrolled up: {scrolled:?}"
+        );
+        let rect = model.scroll_to_end_rect.expect("indicator hit rect");
+        assert_eq!(rect.height, 1);
+        assert_eq!(
+            rect.y,
+            model.body_area.bottom() - 1,
+            "indicator sits on the transcript's last row"
+        );
+
+        // Clicking beside the label starts a selection, not a jump.
+        let beside = rect.x.saturating_sub(2);
+        model.handle_mouse(&mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            beside,
+            rect.y,
+        ));
+        model.handle_mouse(&mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            beside,
+            rect.y,
+        ));
+        assert!(!model.auto_scroll, "click beside label must not jump");
+        model.selection.clear();
+
+        // Clicking the label re-engages follow-end and hides the indicator.
+        model.handle_mouse(&mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x + 1,
+            rect.y,
+        ));
+        let after = render_text(&mut model, 60, 12);
+        assert!(model.auto_scroll, "clicking indicator resumes follow");
+        assert!(!after.contains("Jump to latest message"));
+        assert!(
+            after.contains("line-29"),
+            "latest content visible: {after:?}"
+        );
+        assert!(model.scroll_to_end_rect.is_none());
+    }
+
+    /// 内容不足一屏时向上滚动不会脱离跟随（TS scrollBy 语义），因此也不
+    /// 显示跳转指示器。
+    #[test]
+    fn jump_indicator_hidden_when_content_fits_viewport() {
+        let mut model = Model::new(60, 12);
+        model.show_header = false;
+        update(
+            &mut model,
+            Msg::NewMessage("assistant".into(), "short".into()),
+        );
+        let _ = render_text(&mut model, 60, 12);
+        update(&mut model, Msg::ScrollUp(1));
+        let text = render_text(&mut model, 60, 12);
+        assert!(model.auto_scroll, "content that fits stays at follow-end");
+        assert!(!text.contains("Jump to latest message"));
+        assert!(model.scroll_to_end_rect.is_none());
+    }
+
+    /// 工具布局缓存（高度 / bash 折行预览）必须随输出、展开态和宽度失效，
+    /// 否则流式优化会显示陈旧的高度或内容。
+    #[test]
+    fn cached_tool_layout_invalidates_on_change() {
+        let mut model = Model::new(80, 60);
+        model.show_header = false;
+        update(
+            &mut model,
+            Msg::ToolStart(
+                "tc-b".into(),
+                "bash".into(),
+                "{\"command\": \"make\"}".into(),
+            ),
+        );
+        update(
+            &mut model,
+            Msg::SetToolOutput(
+                "tc-b".into(),
+                "bash".into(),
+                (0..30).map(|i| format!("row-{i:02}\n")).collect::<String>(),
+            ),
+        );
+        update(
+            &mut model,
+            Msg::ToolEnd("tc-b".into(), "bash".into(), false),
+        );
+        let collapsed = render_to_buffer(&mut model);
+        let collapsed_h = model.content_height;
+        let screen = buffer_rows_text(&collapsed, model.width, model.height);
+        assert!(
+            screen.contains("row-29"),
+            "bash preview shows tail: {screen}"
+        );
+        assert!(!screen.contains("row-00"), "collapsed hides head: {screen}");
+
+        update(&mut model, Msg::ToggleToolExpansion);
+        let expanded = render_to_buffer(&mut model);
+        let expanded_h = model.content_height;
+        assert!(expanded_h > collapsed_h, "expanded output grows the box");
+        let screen = buffer_rows_text(&expanded, model.width, model.height);
+        assert!(screen.contains("row-00"), "expanded shows head: {screen}");
+
+        update(
+            &mut model,
+            Msg::SetToolOutput("tc-b".into(), "bash".into(), "tiny\n".into()),
+        );
+        let _ = render_to_buffer(&mut model);
+        assert!(
+            model.content_height < expanded_h,
+            "rewriting output invalidates the cached height"
+        );
+        let screen = buffer_rows_text(&render_to_buffer(&mut model), model.width, model.height);
+        assert!(screen.contains("tiny"));
+        assert!(!screen.contains("row-00"), "stale rows gone: {screen}");
+
+        // Width changes alter the wrapped title/output layout.
+        update(&mut model, Msg::Resize(40, 60));
+        let _ = render_to_buffer(&mut model);
+        update(&mut model, Msg::Resize(80, 60));
+        let _ = render_to_buffer(&mut model);
+        assert!(model.content_height >= 1);
+    }
+
+    fn buffer_rows_text(buf: &Buffer, width: u16, height: u16) -> String {
+        (0..height)
+            .map(|y| buffer_row_text(buf, 0, y, width))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// 渲染辅助：TestBackend 画当前视图，返回非空行拼接文本。
     fn render_text(model: &mut Model, w: u16, h: u16) -> String {
         use ratatui::backend::TestBackend;
@@ -9118,8 +9567,10 @@ mod tests {
     fn bv(role: &'static str) -> BlockView {
         BlockView {
             role,
-            md_lines: Vec::new(),
+            md_lines: Arc::new(Vec::new()),
             plain_lines: Vec::new(),
+            tool_id: 0,
+            tool_revision: 0,
             tool_name: String::new(),
             tool_args: String::new(),
             cwd: String::new(),
@@ -9128,10 +9579,11 @@ mod tests {
             tool_truncation: None,
             tool_started_at: None,
             tool_ended_at: None,
-            thinking_lines: Vec::new(),
+            thinking_lines: Arc::new(Vec::new()),
             stop_reason: None,
             error_message: None,
             custom: None,
+            tool_layout: None,
         }
     }
 

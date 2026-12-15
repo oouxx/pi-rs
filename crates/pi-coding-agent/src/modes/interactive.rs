@@ -25,6 +25,13 @@ mod mcp_ui;
 const DOUBLE_CTRL_C_WINDOW_MS: u64 = 500;
 const SPINNER_TICK_MS: u64 = 100;
 
+/// Minimum interval between redraws triggered purely by streaming updates.
+/// Deltas keep accumulating in the model (each `StreamText` update is cheap),
+/// but a fast provider cannot force a full markdown re-render per token; the
+/// event loop still redraws immediately for input (e.g. scrolling while a
+/// response is streaming).
+const STREAM_FRAME_INTERVAL_MS: u64 = 16;
+
 // ============================================================================
 // AgentCmd — commands that need the session mutex (executed by the
 // background task, which holds the lock across an agent run)
@@ -3494,13 +3501,19 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
     }
 
     let mut tick_timer = tokio::time::interval(tokio::time::Duration::from_millis(SPINNER_TICK_MS));
+    let mut last_draw = Instant::now();
+    let mut pending_redraw = false;
     loop {
         if state.quit {
             break;
         }
 
+        let frame_deadline = tokio::time::Instant::from_std(last_draw)
+            + tokio::time::Duration::from_millis(STREAM_FRAME_INTERVAL_MS);
         let action = tokio::select! {
-            _ = tick_timer.tick() => Action::Tick,
+            // Flush a stream-deferred redraw once the frame interval elapsed.
+            _ = tokio::time::sleep_until(frame_deadline), if pending_redraw => None,
+            _ = tick_timer.tick() => Some(Action::Tick),
             Some(input) = input_rx.recv() => {
                 match input {
                     pi_tui::terminal::InputEvent::Key(key) => {
@@ -3508,13 +3521,13 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
                         if key.kind != KeyEventKind::Press {
                             continue;
                         }
-                        Action::Key(key)
+                        Some(Action::Key(key))
                     }
                     pi_tui::terminal::InputEvent::ScrollUp(lines) => {
-                        Action::Agent(pi_tui::Msg::ScrollUp(lines))
+                        Some(Action::Agent(pi_tui::Msg::ScrollUp(lines)))
                     }
                     pi_tui::terminal::InputEvent::ScrollDown(lines) => {
-                        Action::Agent(pi_tui::Msg::ScrollDown(lines))
+                        Some(Action::Agent(pi_tui::Msg::ScrollDown(lines)))
                     }
                     // Non-wheel mouse events drive app-owned text selection
                     // (TS `TuiAltScreen.handleMouseEvent`). Pure motion events
@@ -3524,54 +3537,78 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
                         if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
                             continue;
                         }
-                        Action::Agent(pi_tui::Msg::Mouse(mouse))
+                        Some(Action::Agent(pi_tui::Msg::Mouse(mouse)))
                     }
                     // Focus loss cancels an in-progress selection grip
                     // (TS `FOCUS_OUT`).
                     pi_tui::terminal::InputEvent::FocusLost => {
-                        Action::Agent(pi_tui::Msg::FocusLost)
+                        Some(Action::Agent(pi_tui::Msg::FocusLost))
                     }
                     // Bracketed paste → editor `handle_paste` (TS `handlePaste`).
                     pi_tui::terminal::InputEvent::Paste(text) => {
-                        Action::Agent(pi_tui::Msg::Paste(text))
+                        Some(Action::Agent(pi_tui::Msg::Paste(text)))
                     }
                     // 尺寸变化：更新模型 + 强制全量重绘（见下方 resize 分支）。
                     pi_tui::terminal::InputEvent::Resize(w, h) => {
-                        Action::Agent(pi_tui::Msg::Resize(w, h))
+                        Some(Action::Agent(pi_tui::Msg::Resize(w, h)))
                     }
                 }
             }
-            Some(msg) = agent_rx.recv() => Action::Agent(msg),
-            Some(msg) = result_rx.recv() => Action::Agent(msg),
-            Some(action) = ui_rx.recv() => Action::Ui(action),
+            Some(msg) = agent_rx.recv() => Some(Action::Agent(msg)),
+            Some(msg) = result_rx.recv() => Some(Action::Agent(msg)),
+            Some(action) = ui_rx.recv() => Some(Action::Ui(action)),
         };
 
-        let is_tick = matches!(&action, Action::Tick);
-        let outcome = update(&mut state, action);
-        // Keep `ui.getEditorText` in sync with the live editor (the extension
-        // API is synchronous, so it reads this handle instead of the state).
-        if let Ok(mut text) = editor_text_handle.lock() {
-            *text = state.model.input.value().to_string();
+        let mut redraw = pending_redraw;
+        let mut stream_redraw = false;
+        if let Some(action) = action {
+            // Streaming content/tool updates can arrive far faster than a
+            // terminal frame; coalesce those redraws into at most one frame
+            // per interval so input (scrolling up while a response streams)
+            // stays responsive.
+            stream_redraw = matches!(
+                &action,
+                Action::Agent(
+                    pi_tui::Msg::StreamText(_)
+                        | pi_tui::Msg::SetToolOutput(..)
+                        | pi_tui::Msg::SetToolDetails(..)
+                        | pi_tui::Msg::SetToolTruncation(..)
+                )
+            );
+            let is_tick = matches!(&action, Action::Tick);
+            let outcome = update(&mut state, action);
+            // Keep `ui.getEditorText` in sync with the live editor (the extension
+            // API is synchronous, so it reads this handle instead of the state).
+            if let Ok(mut text) = editor_text_handle.lock() {
+                *text = state.model.input.value().to_string();
+            }
+            redraw |= outcome.redraw;
+            if is_tick {
+                redraw |= refresh_status(&mut state, &ui_session).await;
+            }
+            for effect in outcome.effects {
+                execute_effect(
+                    effect,
+                    &agent_handle,
+                    &compaction_abort,
+                    &retry_abort,
+                    &queue_mirrors,
+                    &cmd_tx,
+                    &completion_sources,
+                    &result_tx,
+                )
+                .await;
+            }
+            if state.quit {
+                break;
+            }
         }
-        let mut redraw = outcome.redraw;
-        if is_tick {
-            redraw |= refresh_status(&mut state, &ui_session).await;
-        }
-        for effect in outcome.effects {
-            execute_effect(
-                effect,
-                &agent_handle,
-                &compaction_abort,
-                &retry_abort,
-                &queue_mirrors,
-                &cmd_tx,
-                &completion_sources,
-                &result_tx,
-            )
-            .await;
-        }
-        if state.quit {
-            break;
+        if redraw
+            && stream_redraw
+            && last_draw.elapsed() < tokio::time::Duration::from_millis(STREAM_FRAME_INTERVAL_MS)
+        {
+            pending_redraw = true;
+            continue;
         }
         if redraw {
             // Line-level diff rendering (TS `TuiAltScreen.doRender`): compare and
@@ -3587,7 +3624,9 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
                 .line_screen
                 .render(&lines, cursor, area.width, area.height);
             terminal.ratatui_terminal().swap_buffers();
+            last_draw = Instant::now();
         }
+        pending_redraw = false;
     }
 
     // ── Cleanup ──────────────────────────────────────────────────────────

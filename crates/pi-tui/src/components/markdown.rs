@@ -11,11 +11,13 @@
 //! `/theme dark` → `/theme light` switch re-colours existing blocks (TS
 //! drives every markdown element from the one global `theme` instance).
 
+use std::sync::Arc;
+
 use ratatui::style::Color as RataColor;
 use ratatui::text::Line;
 use xai_grok_markdown::{MarkdownStyle, StreamingMarkdownRenderer, Syntect};
 
-use crate::render::wrap::word_wrap_lines_with_joiners;
+use crate::render::wrap::{line_to_static, word_wrap_line_with_joiners};
 use crate::theme::Theme;
 
 /// Theme type for markdown rendering — grok-build's style configuration.
@@ -210,13 +212,28 @@ pub struct Markdown {
     /// message and thinking block.
     syntect: &'static Syntect,
     dirty: bool,
-    wrapped: Vec<Line<'static>>,
+    /// Wrapped output, shared with transcript blocks so rebuilding a frame
+    /// clones an `Arc` instead of every styled line of every message.
+    wrapped: Arc<Vec<Line<'static>>>,
     /// Soft-wrap joiners (one per wrapped row, from grok-build's
     /// `word_wrap_lines_with_joiners`) — the exact substring skipped at each
     /// wrap boundary, for copy/selection fidelity once a scrollback layer
     /// exists. `None` rows are hard breaks.
     joiners: Vec<Option<String>>,
     wrap_width: usize,
+    /// Number of logical lines in the last rendered view.
+    logical_lines: usize,
+    /// Cumulative row offsets: `line_row_offsets[i]` is the row index where
+    /// logical line `i` starts; length is `logical_lines + 1`.
+    line_row_offsets: Vec<usize>,
+    /// Whether `wrapped`/`line_row_offsets` can be reused for the frozen
+    /// prefix (cleared by a theme change, which re-colours every line).
+    wrap_cache_valid: bool,
+    /// Number of leading logical lines whose wrapped rows were verified
+    /// frozen by the *previous* render. Only this prefix is reusable after a
+    /// new chunk arrives; lines that become frozen during the current render
+    /// may still have changed content in this pass.
+    wrapped_frozen_lines: usize,
 }
 
 impl Markdown {
@@ -237,9 +254,13 @@ impl Markdown {
             renderer,
             syntect: shared_syntect_for_theme(theme),
             dirty: true,
-            wrapped: Vec::new(),
+            wrapped: Arc::new(Vec::new()),
             joiners: Vec::new(),
             wrap_width: 0,
+            logical_lines: 0,
+            line_row_offsets: vec![0],
+            wrap_cache_valid: true,
+            wrapped_frozen_lines: 0,
         };
         let _ = md.render(width);
         md
@@ -252,6 +273,8 @@ impl Markdown {
         self.renderer.set_style(style_from_theme(theme));
         self.syntect = shared_syntect_for_theme(theme);
         self.dirty = true;
+        // Every styled line must be rebuilt for the new palette.
+        self.wrap_cache_valid = false;
     }
 
     /// Append streaming text and mark for re-render.
@@ -267,20 +290,67 @@ impl Markdown {
         self.renderer.source()
     }
 
-    /// Get rendered lines (re-renders if dirty).
-    pub fn render(&mut self, width: usize) -> &[Line<'static>] {
+    /// Ensure the wrapped output matches the current source and width.
+    ///
+    /// Streaming markdown keeps a frozen prefix of output lines unchanged as
+    /// new chunks arrive. Wrapping is per logical line, so rows in that frozen
+    /// prefix are reused and only the still-changing tail is re-wrapped —
+    /// avoiding an O(doc) re-wrap on every token of a long streaming message.
+    fn ensure_rendered(&mut self, width: usize) {
         // Guard against degenerate widths (0 would make wrapping misbehave).
         let width = width.max(1);
-        if self.dirty || self.wrap_width != width {
-            self.renderer.render(Some(self.syntect));
-            let logical = self.renderer.view().lines.to_vec();
-            let (wrapped, joiners) = word_wrap_lines_with_joiners(logical, width);
-            self.wrapped = wrapped;
-            self.joiners = joiners;
-            self.wrap_width = width;
-            self.dirty = false;
+        if !self.dirty && self.wrap_width == width {
+            return;
         }
+        let width_changed = self.wrap_width != width;
+        self.renderer.render(Some(self.syntect));
+        let total_lines = self.renderer.view().lines.len();
+        let reuse_lines = if self.wrap_cache_valid && !width_changed {
+            self.wrapped_frozen_lines
+                .min(self.logical_lines)
+                .min(total_lines)
+        } else {
+            0
+        };
+        let wrapped = Arc::make_mut(&mut self.wrapped);
+        let reuse_rows = self
+            .line_row_offsets
+            .get(reuse_lines)
+            .copied()
+            .unwrap_or(wrapped.len());
+        wrapped.truncate(reuse_rows);
+        self.joiners.truncate(reuse_rows);
+        self.line_row_offsets.truncate(reuse_lines + 1);
+        if self.line_row_offsets.is_empty() {
+            self.line_row_offsets.push(0);
+        }
+        for idx in reuse_lines..total_lines {
+            let line = &self.renderer.view().lines[idx];
+            let (rows, joiners) = word_wrap_line_with_joiners(line, width);
+            for (row, joiner) in rows.iter().zip(joiners) {
+                wrapped.push(line_to_static(row));
+                self.joiners.push(joiner);
+            }
+            self.line_row_offsets.push(wrapped.len());
+        }
+        self.logical_lines = total_lines;
+        self.wrapped_frozen_lines = self.renderer.frozen_lines_count().min(total_lines);
+        self.wrap_width = width;
+        self.dirty = false;
+        self.wrap_cache_valid = true;
+    }
+
+    /// Get rendered lines (re-renders if dirty).
+    pub fn render(&mut self, width: usize) -> &[Line<'static>] {
+        self.ensure_rendered(width);
         &self.wrapped
+    }
+
+    /// Get rendered lines as a cheaply shareable handle (transcript blocks
+    /// clone this per frame instead of cloning every line/span).
+    pub fn render_shared(&mut self, width: usize) -> Arc<Vec<Line<'static>>> {
+        self.ensure_rendered(width);
+        Arc::clone(&self.wrapped)
     }
 
     /// Soft-wrap joiners parallel to the last [`Self::render`] result.

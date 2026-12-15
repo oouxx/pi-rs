@@ -173,6 +173,7 @@ TS 侧 JSON wire format 一律是 **camelCase**（`sourceInfo`、`firstKeptEntry
 | 40 | **JS `toFixed` 与 Rust `{:.N}` 的 tie 规则不同** | `1.25.toFixed(1) === "1.3"`（精确 tie 远离零）；`1.005.toFixed(2)` 受二进制表示影响 | Rust `format!("{:.1}", 1.25)` 是 `"1.2"`（half-to-even） | 用 `pi_ai::utils::text::to_fixed` / `pi-tui::text_utils::to_fixed`（先 `(v*10^n).round()/10^n` 再格式化） |
 | 41 | **gitignore 不是简单 glob** | `ignore` npm 包支持 `**`、anchored 模式、目录-only 模式、negation 顺序与父目录匹配 | 手写 `contains`/`starts_with`/`ends_with` 只覆盖 `*` 前后缀，`**`/目录/negation 会误判 | 用 `ignore` crate 的 `GitignoreBuilder` + `matched_path_or_any_parents(path, is_dir)` |
 | 42 | **JS number 参数可能为小数/负数** | `limit ?? 500` 后直接参与 `results.length >= limit`；`2.5` 实际允许 3 条，`-1` 立即停止；`Array.slice` 再按 ToInteger 截断 | `as_u64()` 对小数/负数返回 `None`，静默回退默认值（例如 500），行为差异最大 | 需要时按 `as_f64()` 保留原值，比较用 f64，切片前再 `trunc()`；不能一律转 `usize` |
+| 43 | **内容追加重置交互状态** | TS 里「用户交互状态」与「内容增长」解耦：ScrollView 的 `followingEnd` 只由用户滚动/`scrollToEnd` 改变，新消息或流式输出追加只更新内容，不改变跟随状态（不跟随就保持当前 `scrollTop` 锚点） | Rust 在 `push_message` 里顺手写 `auto_scroll = true`，于是流式/多消息 run 中每来一条新消息就把正在向上阅读的用户拽回底部；单测在「已在跟随」状态下验证通过，掩盖了手动滚动后的回归 | 内容追加路径不写跟随状态；只有用户动作（End / 点击跳转指示器 / 滚到底部）改变它。补「向上滚动 + 流式追加 + 新消息到达」的视口锚定测试 |
 
 > 复核重点（CLAUDE.md）：是否引入了上表模式、生命周期/所有权是否合理、错误路径
 > 是否正确传播、状态机事件顺序是否与原版一致。

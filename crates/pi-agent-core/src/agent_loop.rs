@@ -414,7 +414,7 @@ async fn execute_tool_calls_sequential(
 
         let tool_result_message = create_tool_result_message(&finalized);
         emit(AgentEvent::MessageStart {
-            message: tool_result_message.clone(),
+            message: Arc::new(tool_result_message.clone()),
         })
         .await;
         emit(AgentEvent::MessageEnd {
@@ -565,7 +565,7 @@ async fn execute_tool_calls_parallel(
     for finalized in &ordered_finalized {
         let tool_result_message = create_tool_result_message(finalized);
         emit(AgentEvent::MessageStart {
-            message: tool_result_message.clone(),
+            message: Arc::new(tool_result_message.clone()),
         })
         .await;
         emit(AgentEvent::MessageEnd {
@@ -616,7 +616,7 @@ async fn fail_tool_calls_from_truncated_message(
         .await;
         let tool_result_message = create_tool_result_message(&finalized);
         emit(AgentEvent::MessageStart {
-            message: tool_result_message.clone(),
+            message: Arc::new(tool_result_message.clone()),
         })
         .await;
         emit(AgentEvent::MessageEnd {
@@ -808,7 +808,7 @@ async fn stream_assistant_response(
                 // push the final message once in Done/Error instead of cloning
                 // the partial into `context.messages` on every delta.
                 emit(AgentEvent::MessageStart {
-                    message: agent_message_from_assistant(partial),
+                    message: Arc::new(agent_message_from_assistant(partial)),
                 })
                 .await;
             }
@@ -824,7 +824,7 @@ async fn stream_assistant_response(
                 if partial_message.is_some() {
                     partial_message = Some(partial.clone());
                     emit(AgentEvent::MessageUpdate {
-                        message: agent_message_from_assistant(partial),
+                        message: Arc::new(agent_message_from_assistant(partial)),
                         assistant_message_event: event,
                     })
                     .await;
@@ -863,7 +863,7 @@ async fn stream_assistant_response(
                 context.messages.push(final_agent.clone());
                 if !added_partial {
                     emit(AgentEvent::MessageStart {
-                        message: final_agent.clone(),
+                        message: Arc::new(final_agent.clone()),
                     })
                     .await;
                 }
@@ -901,7 +901,7 @@ async fn stream_assistant_response(
     context.messages.push(final_agent.clone());
     if !added_partial {
         emit(AgentEvent::MessageStart {
-            message: final_agent.clone(),
+            message: Arc::new(final_agent.clone()),
         })
         .await;
     }
@@ -1220,7 +1220,7 @@ pub async fn run_agent_loop(
 
     for message in &initial_messages {
         emit(AgentEvent::MessageStart {
-            message: message.clone(),
+            message: Arc::new(message.clone()),
         })
         .await;
         emit(AgentEvent::MessageEnd {
@@ -1467,7 +1467,7 @@ async fn run_loop(
                     declare_tool_changes(&current_context.messages, &declarations, &queued);
                 for message in declared {
                     emit(AgentEvent::MessageStart {
-                        message: message.clone(),
+                        message: Arc::new(message.clone()),
                     })
                     .await;
                     emit(AgentEvent::MessageEnd {
@@ -3858,9 +3858,14 @@ mod tests {
         let custom_events: Vec<&AgentEvent> = events
             .iter()
             .filter(|e| match e {
-                AgentEvent::MessageStart { message } | AgentEvent::MessageEnd { message } => {
-                    matches!(message, AgentMessage::Custom { custom_type, .. } if custom_type == "steer")
-                }
+                AgentEvent::MessageStart { message } => matches!(
+                    message.as_ref(),
+                    AgentMessage::Custom { custom_type, .. } if custom_type == "steer"
+                ),
+                AgentEvent::MessageEnd { message } => matches!(
+                    message,
+                    AgentMessage::Custom { custom_type, .. } if custom_type == "steer"
+                ),
                 _ => false,
             })
             .collect();
@@ -3878,14 +3883,24 @@ mod tests {
             .expect("a second turn started");
         let custom_index = events
             .iter()
-            .position(|e| matches!(e, AgentEvent::MessageStart { message } if matches!(message, AgentMessage::Custom { .. })))
+            .position(|e| {
+                matches!(
+                    e,
+                    AgentEvent::MessageStart { message }
+                        if matches!(message.as_ref(), AgentMessage::Custom { .. })
+                )
+            })
             .expect("prepared message emitted");
         let next_request_index = events
             .iter()
             .enumerate()
             .filter(|(i, e)| {
                 *i > custom_index
-                    && matches!(e, AgentEvent::MessageStart { message } if matches!(message, AgentMessage::Assistant { .. }))
+                    && matches!(
+                        e,
+                        AgentEvent::MessageStart { message }
+                            if matches!(message.as_ref(), AgentMessage::Assistant { .. })
+                    )
             })
             .map(|(i, _)| i)
             .next()
@@ -4002,14 +4017,18 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let declared_write = events.iter().any(|e| match e {
-            AgentEvent::MessageStart { message } | AgentEvent::MessageEnd { message } => {
-                match message {
-                    AgentMessage::System { tools_added, .. } => tools_added
-                        .as_ref()
-                        .is_some_and(|tools| tools.iter().any(|t| t.name == "write")),
-                    _ => false,
-                }
-            }
+            AgentEvent::MessageStart { message } => match message.as_ref() {
+                AgentMessage::System { tools_added, .. } => tools_added
+                    .as_ref()
+                    .is_some_and(|tools| tools.iter().any(|t| t.name == "write")),
+                _ => false,
+            },
+            AgentEvent::MessageEnd { message } => match message {
+                AgentMessage::System { tools_added, .. } => tools_added
+                    .as_ref()
+                    .is_some_and(|tools| tools.iter().any(|t| t.name == "write")),
+                _ => false,
+            },
             _ => false,
         });
         assert!(

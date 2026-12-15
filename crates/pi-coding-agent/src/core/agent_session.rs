@@ -3068,12 +3068,12 @@ impl AgentSession {
                 // ── 1. Handle queue updates and state resets ──
                 // Reset overflow recovery on any new user message (matching TS)
                 if let AgentEvent::MessageStart { ref message } = event {
-                    if let AgentMessage::User { .. } = message {
+                    if let AgentMessage::User { .. } = message.as_ref() {
                         *_overflow
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
                     }
-                    if let AgentMessage::User { ref content, .. } = message {
+                    if let AgentMessage::User { ref content, .. } = message.as_ref() {
                         let message_text: String = content
                             .iter()
                             .filter_map(|b| {
@@ -3359,14 +3359,14 @@ impl AgentSession {
                         message,
                         tool_results,
                     },
-                    AgentEvent::MessageStart { message } => {
-                        AgentSessionEvent::MessageStart { message }
-                    }
+                    AgentEvent::MessageStart { message } => AgentSessionEvent::MessageStart {
+                        message: (*message).clone(),
+                    },
                     AgentEvent::MessageUpdate {
                         message,
                         assistant_message_event,
                     } => AgentSessionEvent::MessageUpdate {
-                        message,
+                        message: (*message).clone(),
                         assistant_message_event,
                     },
                     AgentEvent::MessageEnd { message } => AgentSessionEvent::MessageEnd { message },

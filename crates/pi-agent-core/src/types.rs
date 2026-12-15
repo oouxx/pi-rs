@@ -335,7 +335,7 @@ pub struct AgentState {
     pub tools: Vec<Arc<DynTool>>,
     pub messages: Vec<AgentMessage>,
     pub is_streaming: bool,
-    pub streaming_message: Option<AgentMessage>,
+    pub streaming_message: Option<std::sync::Arc<AgentMessage>>,
     pub pending_tool_calls: HashSet<String>,
     pub error_message: Option<String>,
 }
@@ -369,10 +369,10 @@ pub enum AgentEvent {
         tool_results: Vec<AgentMessage>,
     },
     MessageStart {
-        message: AgentMessage,
+        message: std::sync::Arc<AgentMessage>,
     },
     MessageUpdate {
-        message: AgentMessage,
+        message: std::sync::Arc<AgentMessage>,
         assistant_message_event: AssistantMessageEvent,
     },
     MessageEnd {

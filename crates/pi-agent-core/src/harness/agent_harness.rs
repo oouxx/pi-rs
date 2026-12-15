@@ -1049,7 +1049,7 @@ where
         let failure_msg = create_failure_message(&model, error, aborted);
         let emit = self.create_event_sink();
         emit(AgentEvent::MessageStart {
-            message: failure_msg.clone(),
+            message: std::sync::Arc::new(failure_msg.clone()),
         })
         .await;
         emit(AgentEvent::MessageEnd {

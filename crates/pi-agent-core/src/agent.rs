@@ -1152,7 +1152,7 @@ impl Agent {
             timestamp: chrono::Utc::now().timestamp_millis(),
         };
         emit(AgentEvent::MessageStart {
-            message: failure_message.clone(),
+            message: std::sync::Arc::new(failure_message.clone()),
         })
         .await;
         emit(AgentEvent::MessageEnd {
@@ -1187,7 +1187,7 @@ impl Agent {
                     let mut s = state.write().await;
                     match &event {
                         AgentEvent::MessageStart { message } => {
-                            if matches!(message, AgentMessage::Assistant { .. }) {
+                            if matches!(message.as_ref(), AgentMessage::Assistant { .. }) {
                                 s.streaming_message = Some(message.clone());
                             }
                         }

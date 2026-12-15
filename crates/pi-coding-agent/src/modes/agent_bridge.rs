@@ -292,30 +292,30 @@ pub async fn subscribe_agent(session: &mut AgentSession, tx: mpsc::UnboundedSend
         let retry_snapshot = retry_snapshot.clone();
         Box::pin(async move {
             match &event {
-                CoreAgentEvent::MessageStart {
-                    message: pi_agent_core::types::AgentMessage::User { content, .. },
-                    ..
-                } => {
-                    let text: String = content
-                        .iter()
-                        .filter_map(|b| {
-                            if let pi_agent_core::pi_ai_types::ContentBlock::Text { text, .. } = b {
-                                Some(text.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if !text.is_empty() {
-                        let _ = tx.send(AgentEvent::UserMessage(text));
+                CoreAgentEvent::MessageStart { message, .. } => match message.as_ref() {
+                    pi_agent_core::types::AgentMessage::User { content, .. } => {
+                        let text: String = content
+                            .iter()
+                            .filter_map(|b| {
+                                if let pi_agent_core::pi_ai_types::ContentBlock::Text {
+                                    text, ..
+                                } = b
+                                {
+                                    Some(text.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !text.is_empty() {
+                            let _ = tx.send(AgentEvent::UserMessage(text));
+                        }
                     }
-                }
-                CoreAgentEvent::MessageStart {
-                    message: pi_agent_core::types::AgentMessage::Assistant { .. },
-                    ..
-                } => {
-                    let _ = tx.send(AgentEvent::AssistantMessageStart);
-                }
+                    pi_agent_core::types::AgentMessage::Assistant { .. } => {
+                        let _ = tx.send(AgentEvent::AssistantMessageStart);
+                    }
+                    _ => {}
+                },
                 CoreAgentEvent::AgentStart => {
                     let _ = tx.send(AgentEvent::AgentRunStart);
                 }

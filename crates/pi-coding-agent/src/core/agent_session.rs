@@ -3734,11 +3734,11 @@ impl AgentSession {
         // After compaction, the last assistant usage reflects pre-compaction context size.
         // We can only trust usage from an assistant that responded after the latest compaction.
         // If no such assistant exists, context token count is unknown until the next LLM response.
-        let mgr = self
+        let branch_entries = self
             .session_manager
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let branch_entries = mgr.get_branch(None);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_branch(None);
 
         // Find the latest compaction entry
         let latest_compaction_idx = branch_entries
@@ -3790,7 +3790,6 @@ impl AgentSession {
                 return None;
             }
         }
-        drop(mgr);
 
         // TS `estimateContextTokens`: use the last valid assistant usage as
         // the base and estimate only the trailing messages after it.

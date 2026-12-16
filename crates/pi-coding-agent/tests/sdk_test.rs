@@ -1976,3 +1976,29 @@ async fn test_services_settings_manager_drives_trust_fallback() {
         "the services' `always` setting must be used when no CLI override is present"
     );
 }
+
+/// 下游（pi-rs-gui 等）把这些 session 调用放进 `tokio::spawn`，future 必须
+/// 保持 `Send`。v1.87.22 的 `get_context_usage` 把 `MutexGuard` 留在提前
+/// `return` 的作用域里、后面还有 `.await`，future 变成 `!Send`，下游编译失败。
+/// 这里只做编译期断言，不实际执行任何调用。
+#[allow(dead_code)]
+fn assert_session_futures_send(session: &pi_coding_agent::core::agent_session::AgentSession) {
+    fn assert_send<T: Send>(_: T) {}
+
+    assert_send(session.get_context_usage());
+    assert_send(session.get_messages());
+    assert_send(session.get_model());
+    assert_send(session.get_thinking_level());
+    assert_send(session.is_streaming());
+    assert_send(session.prompt("hello", None));
+    assert_send(session.abort());
+    assert_send(session.compact(None));
+    assert_send(session.set_thinking_level("high", false));
+    assert_send(session.set_model(make_model(), false));
+    assert_send(session.cycle_model("forward"));
+    assert_send(session.reload());
+    assert_send(session.session_mgr_switch("unused.jsonl", None));
+    assert_send(session.set_steering_mode(pi_agent_core::types::QueueMode::All));
+    assert_send(session.set_follow_up_mode(pi_agent_core::types::QueueMode::All));
+    assert_send(session.dispose_inner());
+}

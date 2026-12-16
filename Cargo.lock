@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "pi-agent-core"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "pi-ai"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "pi-cli"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "colored",
  "image",
@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "pi-coding-agent"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "pi-extension-api"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "async-trait",
  "futures",
@@ -2550,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "pi-extensions"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "async-trait",
  "pi-extension-api",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "pi-mcp"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "pi-tui"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "anstyle",
  "arboard",
@@ -5018,7 +5018,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.87.23"
+version = "1.87.24"
 dependencies = [
  "anyhow",
  "regex",

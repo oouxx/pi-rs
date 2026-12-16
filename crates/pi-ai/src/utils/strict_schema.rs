@@ -158,6 +158,9 @@ fn make_json_schema_node_strict(schema: &mut Value) -> Result<(), String> {
                 .collect::<std::collections::HashSet<_>>()
         })
         .unwrap_or_default();
+    if let Some(unknown) = required.iter().find(|key| !property_names.contains(key)) {
+        return Err(format!("required contains an unknown property: {unknown}"));
+    }
     for key in &property_names {
         let Some(prop) = schema
             .get_mut("properties")
@@ -257,6 +260,20 @@ mod tests {
         assert_eq!(
             strict["properties"]["required_field"],
             serde_json::json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn strict_rejects_unknown_required_property() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a", "missing"]
+        });
+        let err = make_strict_json_schema(&schema).unwrap_err();
+        assert!(
+            err.contains("required contains an unknown property"),
+            "{err}"
         );
     }
 

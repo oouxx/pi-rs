@@ -824,10 +824,17 @@ fn convert_tools(
             tool,
             compat.supports_strict_mode,
         )?;
+        // TS `convertTools` sends the strict-subset schema when strict is
+        // active: closed objects, every property required, optional
+        // non-nullable properties widened to `anyOf: [schema, null]`.
+        // Sending the original schema with `strict: true` is rejected by
+        // OpenAI with "Invalid schema ... strict mode".
+        let parameters =
+            crate::utils::strict_schema::get_json_schema_tool_parameters(&tool.parameters, strict)?;
         let mut function = serde_json::Map::new();
         function.insert("name".into(), json!(tool.name));
         function.insert("description".into(), json!(tool.description));
-        function.insert("parameters".into(), tool.parameters.clone());
+        function.insert("parameters".into(), parameters);
         if compat.supports_strict_mode {
             function.insert("strict".into(), json!(strict.unwrap_or(false)));
         }
@@ -3185,6 +3192,47 @@ mod tests {
 
     /// 回归保护：strict json_schema 必须但不受支持时错误传播（TS
     /// `resolveJsonSchemaStrictSampling` 抛错），不能 eprintln + 静默降级。
+    #[test]
+    fn test_convert_tools_strict_schema_is_closed_and_all_required() {
+        let model = make_test_model();
+        let mut compat = get_compat(&model);
+        compat.supports_strict_mode = true;
+        let tools = vec![Tool {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "number"}
+                },
+                "required": ["path"]
+            }),
+            constrained_sampling: Some(crate::types::ConstrainedSamplingConfig::JsonSchema {
+                strict: crate::types::JsonSchemaStrict::Prefer,
+            }),
+        }];
+        let converted = convert_tools(&tools, &compat).unwrap();
+        let function = &converted[0]["function"];
+        assert_eq!(function["strict"], serde_json::json!(true));
+        assert_eq!(
+            function["parameters"]["additionalProperties"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            function["parameters"]["required"],
+            serde_json::json!(["path", "offset"])
+        );
+        assert_eq!(
+            function["parameters"]["properties"]["offset"],
+            serde_json::json!({"anyOf": [{"type": "number"}, {"type": "null"}]})
+        );
+        assert_eq!(
+            function["parameters"]["properties"]["path"],
+            serde_json::json!({"type": "string"})
+        );
+    }
+
     #[test]
     fn test_convert_tools_strict_require_unsupported_propagates() {
         let model = make_test_model();

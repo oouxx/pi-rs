@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Open a URL or file in the system's default browser/handler.
 ///
@@ -13,8 +13,26 @@ pub fn open_browser(target: &str) {
         ("xdg-open", &[target])
     };
 
-    // Spawn and forget: detach from the child process.
-    // Do NOT call .kill() — that would terminate the opener before
-    // it can communicate with the system browser/handler.
-    let _ = Command::new(program).args(args).spawn();
+    // Match TS `openBrowser`: `stdio: "ignore", detached: true, cwd: "/"`.
+    // A detached launcher has no controlling terminal, so the launched app
+    // cannot read/write the TUI's terminal or join its foreground group; its
+    // stdio must not be inherited either (an inherited stdout would let the
+    // app paint over the alt-screen TUI).
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::utils::shell::spawn_in_new_session_std(&mut cmd);
+    if cfg!(unix) {
+        cmd.current_dir("/");
+    }
+    // Spawn and reap asynchronously (best-effort): don't block the TUI, and
+    // do NOT call .kill() — that would stop the opener before it hands the
+    // URL to the browser.
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }

@@ -120,8 +120,10 @@ impl Terminal {
                                 let _ = input_tx.send(InputEvent::Resize(cols, rows));
                             }
                             Some(Ok(_)) => {}
-                            Some(Err(_)) => break,
-                            None => break,
+                            Some(Err(_)) | None => {
+                                let _ = input_tx.send(InputEvent::Closed);
+                                break;
+                            }
                         }
                     }
                 }
@@ -186,6 +188,9 @@ pub enum InputEvent {
     /// Terminal focus loss (crossterm `Event::FocusLost`, `?1004h`) — cancels
     /// an in-progress selection, mirroring the TS `FOCUS_OUT` path.
     FocusLost,
+    /// The terminal input stream ended (EOF or read error, e.g. a dead
+    /// controlling terminal). The host should stop instead of spinning.
+    Closed,
 }
 
 pub struct ShutdownGuard {
@@ -198,7 +203,13 @@ impl ShutdownGuard {
             let _ = tx.send(());
         }
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = execute!(io::stdout(), DisableBracketedPaste, crossterm::cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            crossterm::event::DisableMouseCapture,
+            DisableFocusChange,
+            crossterm::cursor::Show
+        );
     }
 }
 
@@ -208,5 +219,12 @@ impl Drop for ShutdownGuard {
             let _ = tx.send(());
         }
         let _ = crossterm::terminal::disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            crossterm::event::DisableMouseCapture,
+            DisableFocusChange,
+            crossterm::cursor::Show
+        );
     }
 }

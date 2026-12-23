@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use super::truncate::{format_size, TruncationResult, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 use crate::core::tools::output_accumulator::{OutputAccumulator, OutputAccumulatorOptions};
 use crate::utils::shell::{
-    kill_process_tree, track_detached_child_pid, untrack_detached_child_pid,
+    kill_process_tree, spawn_in_new_session_tokio, track_detached_child_pid,
+    untrack_detached_child_pid,
 };
 
 // ============================================================================
@@ -435,12 +436,11 @@ impl BashOperations for LocalBashOperations {
                 }
             }
 
-            // Set process group for Unix so we can kill the entire tree
-            // (matching TS `killProcessTree` which sends SIGKILL to -pid).
-            #[cfg(unix)]
-            {
-                cmd.process_group(0);
-            }
+            // New session (setsid), matching TS `spawn(..., { detached: true })`:
+            // the child has no controlling terminal, so an app it starts cannot
+            // touch the TUI's terminal / foreground process group. It is also
+            // its own process-group leader for `killProcessTree(-pid)`.
+            spawn_in_new_session_tokio(&mut cmd);
 
             let mut child = cmd
                 .spawn()
@@ -1459,6 +1459,58 @@ mod tests {
             "background child {child_pid} must be killed by timeout"
         );
         let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// The bash child must run in its own session (TS `spawn` detached: true):
+    /// otherwise a launched app shares the TUI's controlling terminal and can
+    /// steal the foreground process group / change terminal state.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_child_runs_in_new_session() {
+        if cfg!(target_os = "windows") {
+            return;
+        }
+        let ops = LocalBashOperations;
+        let _guard = crate::utils::shell::TEST_TRACK_LOCK.lock().await;
+        let out_file =
+            std::env::temp_dir().join(format!("pi-bash-session-test-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out_file);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let cmd = format!("echo $$ > {}; sleep 30", out_file.to_string_lossy());
+        let exec_fut = ops.exec(
+            &cmd,
+            "/tmp",
+            BashExecOptions {
+                on_data: None,
+                signal: Some(rx),
+                timeout: None,
+                env: None,
+                shell_path: None,
+            },
+        );
+        tokio::pin!(exec_fut);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+            _ = &mut exec_fut => panic!("exec finished before sleep started"),
+        }
+        let pid: i32 = std::fs::read_to_string(&out_file)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid");
+        let parent_sid = unsafe { libc::getsid(0) };
+        let child_sid = unsafe { libc::getsid(pid) };
+        tx.send(true).expect("abort");
+        let _ = exec_fut.await;
+        let _ = std::fs::remove_file(&out_file);
+        assert_eq!(
+            child_sid, pid,
+            "child must be a session leader (setsid), sid={child_sid} pid={pid}"
+        );
+        assert_ne!(
+            parent_sid, child_sid,
+            "child must not share the TUI session"
+        );
     }
 
     /// A detached descendant that keeps the inherited stdout pipe open (but

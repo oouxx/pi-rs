@@ -32,6 +32,45 @@ pub fn sanitize_binary_output(input: &str) -> String {
         .collect()
 }
 
+/// Put a child into a new session (POSIX `setsid`), matching Node's
+/// `spawn(..., { detached: true })` used by the TS original.
+///
+/// A session leader has no controlling terminal, so an app/shell the agent
+/// launches cannot read `/dev/tty`, change the terminal's foreground process
+/// group, or otherwise interfere with the running TUI. Its pid is also its
+/// process-group id, which keeps `kill(-pid, ...)` process-tree cleanup working.
+#[cfg(unix)]
+pub fn spawn_in_new_session_std(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub fn spawn_in_new_session_std(_cmd: &mut std::process::Command) {}
+
+/// Tokio-command variant of [`spawn_in_new_session_std`].
+#[cfg(unix)]
+pub fn spawn_in_new_session_tokio(cmd: &mut tokio::process::Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub fn spawn_in_new_session_tokio(_cmd: &mut tokio::process::Command) {}
+
 /// Track a detached child process PID for cleanup on shutdown.
 pub fn track_detached_child_pid(pid: u32) {
     if let Ok(mut pids) = TRACKED_PIDS.lock() {

@@ -5969,6 +5969,7 @@ pub async fn run(
                     InputEvent::ScrollUp(lines) => Msg::ScrollUp(lines),
                     InputEvent::ScrollDown(lines) => Msg::ScrollDown(lines),
                     InputEvent::Resize(w, h) => Msg::Resize(w, h),
+                    InputEvent::Closed => return Ok(()),
                 };
                 let cmds = update(&mut model, msg);
                 for cmd in cmds {

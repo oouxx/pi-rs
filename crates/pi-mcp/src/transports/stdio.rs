@@ -315,10 +315,17 @@ impl McpTransport for StdioTransport {
             StdioStderr::Pipe => std::process::Stdio::piped(),
             StdioStderr::Inherit => std::process::Stdio::inherit(),
         });
+        // New session (setsid), matching TS `spawn(..., { detached: true })`:
+        // the MCP server and anything it spawns must not share the TUI's
+        // controlling terminal/foreground process group.
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            CommandExt::process_group(command.as_std_mut(), 0);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
         let mut child = match command.spawn() {
             Ok(child) => child,

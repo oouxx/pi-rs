@@ -115,12 +115,9 @@ impl BashExecutor {
             .stderr(std::process::Stdio::piped())
             .stdin(std::process::Stdio::null());
 
-        // Set process group for Unix so we can kill the entire tree
-        // (matching TS `killProcessTree` which sends SIGKILL to -pid).
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
+        // New session (setsid), matching TS `spawn(..., { detached: true })`:
+        // child apps cannot touch the TUI's controlling terminal.
+        crate::utils::shell::spawn_in_new_session_tokio(&mut cmd);
 
         let mut child = cmd.spawn()?;
 

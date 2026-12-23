@@ -4195,6 +4195,55 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
         terminal.ratatui_terminal().swap_buffers();
     }
 
+    // Restore the terminal if a panic unwinds out of the TUI (matching TS
+    // `uncaughtException` / `emergencyTerminalExit` cleanup). Without this the
+    // process dies leaving raw mode / alt screen / hidden cursor active.
+    {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            prev(info);
+        }));
+    }
+
+    // SIGTERM/SIGHUP (and external SIGINT) shutdown: the default action kills
+    // the process abruptly and leaves the terminal in raw mode. Ctrl+C typed
+    // in raw mode is still a key event, not SIGINT.
+    let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut hup = signal(SignalKind::hangup()).ok();
+        let mut int = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                match term.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match hup.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match int.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+        let _ = signal_tx.send(());
+    });
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = signal_tx.send(());
+    });
+
     let mut tick_timer = tokio::time::interval(tokio::time::Duration::from_millis(SPINNER_TICK_MS));
     let mut last_draw = Instant::now();
     let mut pending_redraw = false;
@@ -4247,11 +4296,21 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
                     pi_tui::terminal::InputEvent::Resize(w, h) => {
                         Some(Action::Agent(pi_tui::Msg::Resize(w, h)))
                     }
+                    // Terminal input stream ended (EIO/EOF): stop instead of
+                    // spinning forever; cleanup restores what it can.
+                    pi_tui::terminal::InputEvent::Closed => {
+                        state.quit = true;
+                        break;
+                    }
                 }
             }
             Some(msg) = agent_rx.recv() => Some(Action::Agent(msg)),
             Some(msg) = result_rx.recv() => Some(Action::Agent(msg)),
             Some(action) = ui_rx.recv() => Some(Action::Ui(action)),
+            _ = signal_rx.recv() => {
+                state.quit = true;
+                break;
+            }
         };
 
         let mut redraw = pending_redraw;
@@ -4754,6 +4813,9 @@ fn restore_terminal() {
         std::io::stdout(),
         crossterm::terminal::LeaveAlternateScreen,
         crossterm::cursor::Show,
+        crossterm::event::DisableMouseCapture,
+        crossterm::event::DisableFocusChange,
+        crossterm::event::DisableBracketedPaste,
     );
     let _ = crossterm::terminal::disable_raw_mode();
 }

@@ -7,8 +7,8 @@ use crate::pi_ai_types::{ContentBlock, Model, ModelCost, StopReason, ThinkingLev
 use crate::types::{
     AfterToolCallFn, AgentContext, AgentEvent, AgentEventSink, AgentMessage, AgentState,
     AgentTurnContext, BeforeToolCallFn, ConvertToLlmFn, FinishTurnFn, GetApiKeyFn,
-    PrepareNextTurnFn, PrepareNextTurnOptionsFn, PrepareRequestFn, QueueMode, StreamFn,
-    TransformContextFn,
+    PrepareNextTurnFn, PrepareNextTurnOptionsFn, PrepareRequestFn, QueueItemId, QueueKind,
+    QueueMode, QueuedMessage, StreamFn, TransformContextFn,
 };
 
 /// Global fallback stream function used by `Agent` when callers omit `stream_fn`
@@ -47,8 +47,10 @@ pub struct ImageContentRef<'a> {
 }
 
 struct PendingMessageQueue {
-    messages: Vec<AgentMessage>,
+    items: Vec<QueuedMessage>,
     mode: QueueMode,
+    kind: QueueKind,
+    next_seq: u64,
 }
 
 /// 同步入队用的临时守卫（包 tokio MutexGuard，暴露 `enqueue`）。
@@ -57,42 +59,67 @@ pub struct PendingMessageQueueGuard<'a> {
 }
 
 impl PendingMessageQueueGuard<'_> {
-    pub fn enqueue(&mut self, message: AgentMessage) {
-        self.guard.enqueue(message);
+    /// 入队并返回稳定 id（同 [`Agent::follow_up`]）。
+    pub fn enqueue(&mut self, message: AgentMessage) -> QueueItemId {
+        self.guard.enqueue(message)
     }
 }
 
 impl PendingMessageQueue {
-    fn new(mode: QueueMode) -> Self {
+    fn new(mode: QueueMode, kind: QueueKind) -> Self {
         Self {
-            messages: Vec::new(),
+            items: Vec::new(),
             mode,
+            kind,
+            next_seq: 0,
         }
     }
 
-    fn enqueue(&mut self, message: AgentMessage) {
-        self.messages.push(message);
+    fn enqueue(&mut self, message: AgentMessage) -> QueueItemId {
+        self.next_seq += 1;
+        let id = format!("{}-{}", self.kind.id_prefix(), self.next_seq);
+        self.items.push(QueuedMessage {
+            id: id.clone(),
+            kind: self.kind,
+            message,
+        });
+        id
     }
 
     fn peek(&self) -> Vec<AgentMessage> {
         match self.mode {
-            QueueMode::All => self.messages.clone(),
-            QueueMode::OneAtATime => self.messages.first().cloned().into_iter().collect(),
+            QueueMode::All => self.items.iter().map(|i| i.message.clone()).collect(),
+            QueueMode::OneAtATime => self
+                .items
+                .first()
+                .map(|i| i.message.clone())
+                .into_iter()
+                .collect(),
         }
     }
 
     fn drain(&mut self) -> Vec<AgentMessage> {
         let drained = self.peek();
-        self.messages.drain(..drained.len());
+        self.items.drain(..drained.len());
         drained
     }
 
     fn has_items(&self) -> bool {
-        !self.messages.is_empty()
+        !self.items.is_empty()
     }
 
     fn clear(&mut self) {
-        self.messages.clear();
+        self.items.clear();
+    }
+
+    /// 按 id 撤回单条，返回被撤回的消息（不存在则 `None`）。
+    fn withdraw(&mut self, id: &str) -> Option<AgentMessage> {
+        let index = self.items.iter().position(|item| item.id == id)?;
+        Some(self.items.remove(index).message)
+    }
+
+    fn snapshot(&self) -> Vec<QueuedMessage> {
+        self.items.clone()
     }
 }
 
@@ -426,9 +453,11 @@ impl Agent {
             prepare_request: options.prepare_request,
             steering_queue: Arc::new(Mutex::new(PendingMessageQueue::new(
                 options.steering_mode.unwrap_or(QueueMode::OneAtATime),
+                QueueKind::Steering,
             ))),
             follow_up_queue: Arc::new(Mutex::new(PendingMessageQueue::new(
                 options.follow_up_mode.unwrap_or(QueueMode::OneAtATime),
+                QueueKind::FollowUp,
             ))),
             session_id: options.session_id,
             thinking_budgets: options.thinking_budgets,
@@ -589,12 +618,56 @@ impl Agent {
         self.follow_up_queue.lock().await.mode
     }
 
-    pub async fn steer(&self, message: AgentMessage) {
-        self.steering_queue.lock().await.enqueue(message);
+    /// 入队一条 steering 消息（中断当前流），返回它的稳定 id。
+    ///
+    /// 返回的 id 可供 [`Self::withdraw_steering`] / [`Self::withdraw_queued`]
+    /// 撤回；忽略返回值就等于 TS 的 `steer()`。
+    pub async fn steer(&self, message: AgentMessage) -> QueueItemId {
+        self.steering_queue.lock().await.enqueue(message)
     }
 
-    pub async fn follow_up(&self, message: AgentMessage) {
-        self.follow_up_queue.lock().await.enqueue(message);
+    /// 入队一条 follow-up 消息（等当前流结束），返回它的稳定 id。
+    pub async fn follow_up(&self, message: AgentMessage) -> QueueItemId {
+        self.follow_up_queue.lock().await.enqueue(message)
+    }
+
+    /// 按 id 撤回一条 steering 消息，返回被撤回的消息本体。
+    pub async fn withdraw_steering(&self, id: &str) -> Option<AgentMessage> {
+        self.steering_queue.lock().await.withdraw(id)
+    }
+
+    /// 按 id 撤回一条 follow-up 消息，返回被撤回的消息本体。
+    pub async fn withdraw_follow_up(&self, id: &str) -> Option<AgentMessage> {
+        self.follow_up_queue.lock().await.withdraw(id)
+    }
+
+    /// 按 id 撤回任意队列里的消息（先 steering 后 follow-up），
+    /// 返回被撤回的队列项（含所属队列）。
+    pub async fn withdraw_queued(&self, id: &str) -> Option<QueuedMessage> {
+        if let Some(message) = self.steering_queue.lock().await.withdraw(id) {
+            return Some(QueuedMessage {
+                id: id.to_string(),
+                kind: QueueKind::Steering,
+                message,
+            });
+        }
+        self.follow_up_queue
+            .lock()
+            .await
+            .withdraw(id)
+            .map(|message| QueuedMessage {
+                id: id.to_string(),
+                kind: QueueKind::FollowUp,
+                message,
+            })
+    }
+
+    /// 队列快照（steering 在前、follow-up 在后，各自保持入队顺序），
+    /// 带稳定 id；不消耗队列。
+    pub async fn queued_items(&self) -> Vec<QueuedMessage> {
+        let steering = self.steering_queue.lock().await.snapshot();
+        let follow_up = self.follow_up_queue.lock().await.snapshot();
+        steering.into_iter().chain(follow_up).collect()
     }
 
     /// 清空 follow-up 队列并取出全部消息（供自动延续循环在续跑失败时把
@@ -714,6 +787,46 @@ impl Agent {
             .into_iter()
             .collect();
         state.is_streaming = false;
+        state.streaming_message = None;
+        state.pending_tool_calls.clear();
+        state.error_message = None;
+        Ok(())
+    }
+
+    /// 丢弃当前上下文（保留 system 基线），可选把 `handoff` 作为新上下文的
+    /// 第一条消息。
+    ///
+    /// 与 [`Self::reset`] 的区别：不碰队列（排队中的输入属于宿主的输入
+    /// 状态，不该因换上下文而消失），也不要求“完全空闲”——只要没有在飞
+    /// 的 run 就能换上下文。拒绕运行中的 agent。
+    pub async fn reset_messages(&self, handoff: Option<AgentMessage>) -> Result<(), String> {
+        let active = self.active_run.lock().await;
+        if active.is_some() {
+            return Err(
+                "Agent is already processing. Wait for completion before resetting the context."
+                    .to_string(),
+            );
+        }
+        drop(active);
+        let mut state = self.state.write().await;
+        // 与 `reset()` 一样保留回放出来的 system 基线，否则新上下文没有
+        // system prompt。
+        let baseline = {
+            let values: Vec<serde_json::Value> = state
+                .messages
+                .iter()
+                .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
+                .collect();
+            pi_ai::utils::transcript::get_current_system_message(&values)
+        };
+        let mut messages: Vec<AgentMessage> = baseline
+            .and_then(|value| serde_json::from_value::<AgentMessage>(value).ok())
+            .into_iter()
+            .collect();
+        if let Some(handoff) = handoff {
+            messages.push(handoff);
+        }
+        state.messages = messages;
         state.streaming_message = None;
         state.pending_tool_calls.clear();
         state.error_message = None;
@@ -2288,6 +2401,90 @@ mod tests {
 
     /// TS 0.84.1 (#7717): reset rejects while a run is active instead of
     /// clearing transcript/runtime state mid-run.
+    /// `reset_messages` 丢弃旧上下文并保留交接说明；下一次 prompt 的请求上下文
+    /// 只看到 system 基线 + 交接说明 + 新输入，且队列不受影响。
+    #[tokio::test]
+    async fn test_agent_reset_messages_keeps_handoff_and_drops_history() {
+        let seen: Arc<std::sync::Mutex<Vec<Vec<serde_json::Value>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let stream_fn: StreamFn = Arc::new(move |_model, context, _thinking, _opts| {
+            let sink = Arc::clone(&sink);
+            Box::pin(async move {
+                sink.lock().unwrap().push(
+                    context
+                        .messages
+                        .iter()
+                        .map(|m| serde_json::to_value(m).unwrap_or_default())
+                        .collect(),
+                );
+                let msg = make_assistant_message("ok");
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let _ = tx.send(AssistantMessageEvent::Done {
+                    message: msg,
+                    reason: StopReason::Stop,
+                });
+                let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+                Ok(Box::new(stream) as crate::pi_ai_types::StreamResponse)
+            })
+        });
+
+        let agent = Agent::new(AgentOptions {
+            stream_fn: Some(stream_fn),
+            convert_to_llm: Some(Arc::new(crate::harness::messages::convert_to_llm)),
+            ..Default::default()
+        });
+        agent
+            .prompt(PromptInput::Text("old turn"))
+            .await
+            .expect("first prompt");
+
+        let handoff = AgentMessage::User {
+            content: vec![ContentBlock::text("[Context Handoff]\ncarry on")],
+            timestamp: 42,
+        };
+        agent
+            .reset_messages(Some(handoff))
+            .await
+            .expect("reset_messages");
+        let after_reset = agent.messages().await;
+        assert!(
+            !serde_json::to_string(&after_reset)
+                .unwrap()
+                .contains("old turn"),
+            "history is gone: {after_reset:?}"
+        );
+
+        // 队列不因换上下文而消失。
+        agent
+            .follow_up(AgentMessage::User {
+                content: vec![ContentBlock::text("queued")],
+                timestamp: 43,
+            })
+            .await;
+        assert!(
+            agent.has_queued_messages().await,
+            "resetting the context must not drop queued inputs"
+        );
+
+        agent
+            .prompt(PromptInput::Text("new turn"))
+            .await
+            .expect("second prompt");
+
+        let contexts = seen.lock().unwrap().clone();
+        let second = serde_json::to_string(&contexts[1]).unwrap();
+        assert!(
+            !second.contains("old turn"),
+            "request must not carry pre-reset history: {second}"
+        );
+        assert!(
+            second.contains("[Context Handoff]\\ncarry on"),
+            "handoff seeds the new context: {second}"
+        );
+        assert!(second.contains("new turn"), "got {second}");
+    }
+
     #[tokio::test]
     async fn test_agent_reset_rejects_while_running() {
         let agent = std::sync::Arc::new(Agent::new(AgentOptions {
@@ -2384,6 +2581,66 @@ mod tests {
         agent.clear_all_queues().await;
 
         assert!(!agent.has_queued_messages().await);
+    }
+
+    /// 队列项带稳定 id：单条撤回只移除那一条，其余项的顺序与 id 不变。
+    #[tokio::test]
+    async fn test_agent_withdraw_queued_item_by_id() {
+        fn user(text: &str) -> AgentMessage {
+            AgentMessage::User {
+                content: vec![ContentBlock::text(text)],
+                timestamp: 1000,
+            }
+        }
+        fn text(m: &AgentMessage) -> String {
+            let AgentMessage::User { content, .. } = m else {
+                return String::new();
+            };
+            match content.first() {
+                Some(ContentBlock::Text { text, .. }) => text.clone(),
+                _ => String::new(),
+            }
+        }
+
+        let agent = Agent::new(AgentOptions {
+            stream_fn: Some(make_ok_stream_fn("ok")),
+            convert_to_llm: Some(default_convert_to_llm()),
+            ..Default::default()
+        });
+        let s1 = agent.steer(user("s1")).await;
+        let s2 = agent.steer(user("s2")).await;
+        let f1 = agent.follow_up(user("f1")).await;
+        assert_ne!(s1, s2);
+        assert_ne!(s1, f1);
+        // ids carry their queue, so a unified withdraw can never hit the
+        // wrong queue.
+        assert!(s1.starts_with("steer-"), "got {s1}");
+        assert!(f1.starts_with("follow-up-"), "got {f1}");
+
+        // Withdrawing s1 leaves s2 in place with its original id.
+        let withdrawn = agent.withdraw_steering(&s1).await.expect("s1 queued");
+        assert_eq!(text(&withdrawn), "s1");
+        assert!(agent.withdraw_steering(&s1).await.is_none());
+        let remaining: Vec<String> = agent
+            .queued_items()
+            .await
+            .iter()
+            .map(|item| format!("{}={}", item.id, text(&item.message)))
+            .collect();
+        assert_eq!(remaining, vec![format!("{s2}=s2"), format!("{f1}=f1")]);
+
+        // A steering-only withdraw must not reach into the follow-up queue and
+        // vice versa; the unified one finds the right queue.
+        assert!(agent.withdraw_steering(&f1).await.is_none());
+        assert!(agent.withdraw_follow_up(&s2).await.is_none());
+        let withdrawn = agent.withdraw_queued(&f1).await.expect("f1 queued");
+        assert_eq!(withdrawn.kind, QueueKind::FollowUp);
+        assert_eq!(text(&withdrawn.message), "f1");
+        assert!(agent.withdraw_queued(&f1).await.is_none());
+
+        // Withdrawing an unknown id is a no-op, not an error.
+        assert!(agent.withdraw_queued("steer-999").await.is_none());
+        assert_eq!(agent.queued_items().await.len(), 1);
     }
 
     /// `peek_queued_messages()` previews the next batch without consuming it,

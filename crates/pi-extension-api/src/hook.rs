@@ -53,19 +53,36 @@ pub type ArgumentCompletionsFn = Arc<
 // HookResult
 // ============================================================================
 
+/// 带 `terminate` 提示的阻止结果（[`HookResult::Blocked`] 的载荷）。
+///
+/// `before_tool_call` 用它表达“阻止这次工具调用，并提示本轮工具批次结束后
+/// 终止”（对齐 TS blocked 结果的 `terminate: true`）。其它 hook 忽略
+/// `terminate`，`Blocked` 在那里等价于 `Cancel`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookBlock {
+    /// 阻止原因（作为工具的 error 结果文本回到模型）。
+    pub reason: String,
+    /// 本轮所有工具结果都带 `terminate: true` 时，agent loop 跳过后续模型
+    /// 请求直接结束本轮。
+    pub terminate: bool,
+}
+
 /// Modifying hook 的返回类型。
 ///
 /// - `Continue(T)`：继续执行后续 handler，可携带修改后的数据
 /// - `Cancel(String)`：终止后续 handler 执行，携带取消原因
+/// - `Blocked(HookBlock)`：等价于 `Cancel`，额外携带 `terminate` 提示
+///   （仅 `before_tool_call` 消费，见 [`HookBlock`]）
 #[derive(Debug, Clone)]
 pub enum HookResult<T> {
     Continue(T),
     Cancel(String),
+    Blocked(HookBlock),
 }
 
 impl<T> HookResult<T> {
     pub const fn is_cancel(&self) -> bool {
-        matches!(self, Self::Cancel(_))
+        matches!(self, Self::Cancel(_) | Self::Blocked(_))
     }
 
     pub const fn is_continue(&self) -> bool {
@@ -631,11 +648,18 @@ pub trait HookHandler: Send + Sync {
     ///
     /// `ctx` 携带 runtime handle，扩展可在取消时中止当前 turn（对齐原版
     /// `tool_call` 事件的 `abortCurrentTurn`）。
+    ///
+    /// `signal` 是本轮 run 的 abort 信号（`true` = 用户已中止 / Stop 已按下）。
+    /// 需要阻塞等待人工决定（审批 gate）的 handler 应 `tokio::select!` 到
+    /// [`crate::wait_aborted`]（或 `signal.changed()`），否则用户按下 Stop
+    /// 后只能等 handler 自己返回。信号为 `None` 表示调用方没有连接 run 的
+    /// 生命周期（headless / 测试），handler 应照常工作。
     async fn before_tool_call(
         &self,
         _tool_name: String,
         _args: Value,
         _ctx: &crate::ExtensionContext,
+        _signal: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> HookResult<(String, Value)> {
         HookResult::Continue((_tool_name, _args))
     }
@@ -1114,7 +1138,7 @@ impl HookRunner {
                         current = m;
                     }
                 }
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(current)
@@ -1303,7 +1327,7 @@ impl HookRunner {
                 .collect();
             let snapshot = visible.clone();
             match handler.on_context_mut(visible, ctx).await {
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
                 HookResult::Continue(returned) => {
                     if same_messages(&returned, &snapshot) {
                         continue;
@@ -1376,22 +1400,26 @@ impl HookRunner {
     }
 
     /// Run `before_tool_call` handlers in priority order. Returns Cancel on first cancel.
+    ///
+    /// `signal` 原样（按 handler 克隆）转交给每个 handler 的
+    /// [`HookHandler::before_tool_call`]，使它们能 `select!` 到用户中止。
     pub async fn run_before_tool_call(
         &self,
         tool_name: String,
         args: Value,
         ctx: &crate::ExtensionContext,
+        signal: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> HookResult<(String, Value)> {
         let mut current = (tool_name, args);
         for handler in &self.handlers {
             match handler
-                .before_tool_call(current.0.clone(), current.1.clone(), ctx)
+                .before_tool_call(current.0.clone(), current.1.clone(), ctx, signal.clone())
                 .await
             {
                 HookResult::Continue((name, args)) => {
                     current = (name, args);
                 }
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(current)
@@ -1406,7 +1434,7 @@ impl HookRunner {
         for handler in &self.handlers {
             match handler.after_tool_call(event, ctx).await {
                 HookResult::Continue(()) => {}
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(())
@@ -1440,6 +1468,9 @@ impl HookRunner {
                     }
                 }
                 HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                // `terminate` is only meaningful for `before_tool_call`; other
+                // hooks treat a block as a plain cancel.
+                HookResult::Blocked(block) => return HookResult::Cancel(block.reason),
             }
         }
         HookResult::Continue(current)
@@ -1475,7 +1506,7 @@ impl HookRunner {
                         messages.extend(msgs);
                     }
                 }
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue((
@@ -1515,7 +1546,7 @@ impl HookRunner {
                     // `result.images ?? currentImages`).
                     current = (t, imgs.or(current.1));
                 }
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(current)
@@ -1533,7 +1564,7 @@ impl HookRunner {
                 HookResult::Continue(modified) => {
                     current = modified;
                 }
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(current)
@@ -1551,7 +1582,7 @@ impl HookRunner {
                 HookResult::Continue(h) => {
                     current = h;
                 }
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(current)
@@ -1570,7 +1601,7 @@ impl HookRunner {
                 .await
             {
                 HookResult::Continue(()) => {}
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(())
@@ -1589,7 +1620,7 @@ impl HookRunner {
                 .await
             {
                 HookResult::Continue(()) => {}
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(())
@@ -1608,7 +1639,7 @@ impl HookRunner {
                 .await
             {
                 HookResult::Continue(()) => {}
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(())
@@ -1630,7 +1661,7 @@ impl HookRunner {
                         return HookResult::Continue(result);
                     }
                 }
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(SessionBeforeCompactResult::default())
@@ -1648,7 +1679,7 @@ impl HookRunner {
                 .await
             {
                 HookResult::Continue(()) => {}
-                HookResult::Cancel(reason) => return HookResult::Cancel(reason),
+                other @ (HookResult::Cancel(_) | HookResult::Blocked(_)) => return other,
             }
         }
         HookResult::Continue(())
@@ -1815,7 +1846,7 @@ mod tests {
                 assert_eq!(patched.content, tool_result_event().content);
                 assert!(patched.is_error, "isError untouched by this patch");
             }
-            HookResult::Cancel(_) => panic!("must not cancel"),
+            HookResult::Cancel(_) | HookResult::Blocked(_) => panic!("must not cancel"),
         }
     }
 
@@ -1836,7 +1867,7 @@ mod tests {
                 assert!(!patched.is_error);
                 assert_eq!(patched.usage, None);
             }
-            HookResult::Cancel(_) => panic!("must not cancel"),
+            HookResult::Cancel(_) | HookResult::Blocked(_) => panic!("must not cancel"),
         }
     }
 
@@ -1857,7 +1888,7 @@ mod tests {
                 assert!(!r.cancel);
                 assert!(r.compaction.is_none());
             }
-            HookResult::Cancel(_) => panic!("must not cancel"),
+            HookResult::Cancel(_) | HookResult::Blocked(_) => panic!("must not cancel"),
         }
     }
 
@@ -1874,7 +1905,9 @@ mod tests {
             .await
         {
             HookResult::Continue(r) => assert!(r.cancel, "cancel flag is surfaced"),
-            HookResult::Cancel(_) => panic!("cancel is a result flag, not a hook cancel"),
+            HookResult::Cancel(_) | HookResult::Blocked(_) => {
+                panic!("cancel is a result flag, not a hook cancel")
+            }
         }
     }
 
@@ -1906,7 +1939,7 @@ mod tests {
                     "extension compaction is passed back"
                 );
             }
-            HookResult::Cancel(_) => panic!("must not cancel"),
+            HookResult::Cancel(_) | HookResult::Blocked(_) => panic!("must not cancel"),
         }
     }
 
@@ -2092,6 +2125,7 @@ mod tests {
                 name: String,
                 args: Value,
                 _ctx: &crate::ExtensionContext,
+                _signal: Option<tokio::sync::watch::Receiver<bool>>,
             ) -> HookResult<(String, Value)> {
                 self.count.fetch_add(1, Ordering::SeqCst);
                 if self.should_block {
@@ -2126,7 +2160,7 @@ mod tests {
             crate::RuntimeHandle::noop(),
         );
         let result = runner
-            .run_before_tool_call("shell".into(), serde_json::json!({"cmd": "ls"}), &ctx)
+            .run_before_tool_call("shell".into(), serde_json::json!({"cmd": "ls"}), &ctx, None)
             .await;
 
         assert!(result.is_cancel());
@@ -2144,11 +2178,135 @@ mod tests {
             crate::RuntimeHandle::noop(),
         );
         let result = runner
-            .run_before_tool_call("shell".into(), serde_json::json!({"cmd": "ls"}), &ctx)
+            .run_before_tool_call("shell".into(), serde_json::json!({"cmd": "ls"}), &ctx, None)
             .await;
         assert!(result.is_continue());
         if let HookResult::Continue((name, _)) = result {
             assert_eq!(name, "shell");
+        }
+    }
+
+    /// An approval gate handler awaits the run's abort signal: pressing Stop
+    /// must wake it up with a cancel instead of leaving the turn blocked until
+    /// the human answers.
+    #[tokio::test]
+    async fn before_tool_call_selects_on_abort_signal() {
+        struct GatedHook;
+
+        #[async_trait]
+        impl HookHandler for GatedHook {
+            fn name(&self) -> &str {
+                "gate"
+            }
+            async fn before_tool_call(
+                &self,
+                _name: String,
+                _args: Value,
+                _ctx: &crate::ExtensionContext,
+                mut signal: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> HookResult<(String, Value)> {
+                crate::wait_aborted(&mut signal).await;
+                HookResult::Cancel("stopped while waiting for approval".into())
+            }
+        }
+
+        let mut runner = HookRunner::new();
+        runner.register(Box::new(GatedHook));
+        let ctx = crate::ExtensionContext::new(
+            "t".into(),
+            false,
+            crate::ExtensionUIContext::noop(),
+            crate::RuntimeHandle::noop(),
+        );
+
+        // Signal raised mid-wait: the hook must resolve as a cancel.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let waiting = tokio::spawn(async move {
+            runner
+                .run_before_tool_call(
+                    "shell".into(),
+                    serde_json::json!({"cmd": "rm -rf /"}),
+                    &ctx,
+                    Some(rx),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let _ = tx.send(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("hook must wake up when the run is aborted")
+            .expect("task must not panic");
+        match result {
+            HookResult::Cancel(reason) => assert_eq!(reason, "stopped while waiting for approval"),
+            _ => panic!("aborted gate must cancel the call"),
+        }
+    }
+
+    /// `Blocked { terminate: true }` must short-circuit the chain (later
+    /// handlers do not run) and keep its `terminate` hint for the dispatcher.
+    #[tokio::test]
+    async fn blocked_result_short_circuits_with_terminate_hint() {
+        struct BlockingHook {
+            name: &'static str,
+            priority: i32,
+            count: Arc<AtomicU32>,
+        }
+
+        #[async_trait]
+        impl HookHandler for BlockingHook {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn priority(&self) -> i32 {
+                self.priority
+            }
+            async fn before_tool_call(
+                &self,
+                _name: String,
+                _args: Value,
+                _ctx: &crate::ExtensionContext,
+                _signal: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> HookResult<(String, Value)> {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                HookResult::Blocked(crate::HookBlock {
+                    reason: "denied by user".into(),
+                    terminate: true,
+                })
+            }
+        }
+
+        let gate_count = Arc::new(AtomicU32::new(0));
+        let later_count = Arc::new(AtomicU32::new(0));
+        let mut runner = HookRunner::new();
+        runner.register(Box::new(BlockingHook {
+            name: "gate",
+            priority: 10,
+            count: gate_count.clone(),
+        }));
+        runner.register(Box::new(BlockingHook {
+            name: "later",
+            priority: 0,
+            count: later_count.clone(),
+        }));
+        let ctx = crate::ExtensionContext::new(
+            "t".into(),
+            false,
+            crate::ExtensionUIContext::noop(),
+            crate::RuntimeHandle::noop(),
+        );
+
+        let result = runner
+            .run_before_tool_call("shell".into(), serde_json::json!({}), &ctx, None)
+            .await;
+        assert_eq!(gate_count.load(Ordering::SeqCst), 1);
+        assert_eq!(later_count.load(Ordering::SeqCst), 0);
+        match result {
+            HookResult::Blocked(block) => {
+                assert_eq!(block.reason, "denied by user");
+                assert!(block.terminate);
+            }
+            _ => panic!("blocked result must survive the hook chain"),
         }
     }
 
@@ -2258,6 +2416,7 @@ mod context_phase_tests {
         let out = match runner.run_on_context(messages.clone(), &ctx).await {
             HookResult::Continue(m) => m,
             HookResult::Cancel(r) => panic!("unexpected cancel: {r}"),
+            HookResult::Blocked(b) => panic!("unexpected block: {}", b.reason),
         };
         assert!(
             *seen.lock().unwrap(),
@@ -2304,6 +2463,7 @@ mod context_phase_tests {
         {
             HookResult::Continue(m) => m,
             HookResult::Cancel(r) => panic!("unexpected cancel: {r}"),
+            HookResult::Blocked(b) => panic!("unexpected block: {}", b.reason),
         };
         assert_eq!(out.len(), 2, "prompt restored in front of the pruned list");
         assert_eq!(out[0]["role"], "system");

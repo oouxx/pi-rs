@@ -36,3 +36,10 @@
 >   现已加 `rename_all_fields = "camelCase"`（保留 snake_case `alias` 以读旧文件）。
 > - `User` 消息的 `content` 只接受内容块数组，TS 允许 `string` 简写（TS 写的会话
 >   文件里会有），会导致该条消息反序列化失败被静默丢弃；现已接受两种形态。
+
+## 队列项稳定 id / 单条撤回（2026-12-27，pi-rs 扩展）
+
+| # | 位置（文件/函数） | 原 TS 行为 | Rust 实际行为 | 修改原因 | 确认状态 |
+|---|------------------|-----------|---------------|----------|----------|
+| 8 | `types.rs`（`QueueKind`/`QueuedMessage`/`QueueItemId`）、`agent.rs`（`steer`/`follow_up`/`withdraw_steering`/`withdraw_follow_up`/`withdraw_queued`/`queued_items`、`PendingMessageQueue`） | TS 队列是裸 `AgentMessage[]`（`_steeringMessages`/`_followUpMessages`），只能 `clearAllQueues()` 整队清空，无法只撤其中一条 | 队列项带稳定 id（`<kind>-<seq>`，入队时分配，出队/撤回前不变）：`steer()`/`follow_up()` 返回 id（忽略返回值即等于 TS 语义），新增 `withdraw_steering(id)`/`withdraw_follow_up(id)`/`withdraw_queued(id)`（返回被撤回消息）与 `queued_items()` 快照；队列语义（FIFO、`QueueMode::All`/`OneAtATime`、`peek`/`drain`）不变 | 下游宿主（Durable GUI）需要排队 chips 单条撤回 / Stop 后把被撤回的输入回填草稿，TS 没有对应原语 | 已确认保留（纯增量，不改变既有队列语义） |
+| 9 | `agent.rs`（`reset_messages`） | 只有 `reset()`：清消息**并且**清空队列，运行中直接拒绝 | `reset_messages(handoff: Option<AgentMessage>)`：换上下文（保留 system 基线，可选注入交接说明作为新上下文第一条消息），**不动队列**，运行中拒绝 | 会话层 `context reset / handoff`（pi-coding-agent）需要"换上下文但保留待发送输入"；`reset()` 清队列的语义不能复用 | 已确认保留（新增 API，`reset()` 不变） |

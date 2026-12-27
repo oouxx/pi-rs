@@ -157,6 +157,26 @@ pub async fn handle_command(
             Some(rpc_success(id, "abort", None))
         }
 
+        RpcCommand::ResumePending { id } => match session.resume_pending().await {
+            Ok(report) => Some(rpc_success(
+                id,
+                "resume_pending",
+                Some(serde_json::to_value(&report).unwrap_or_default()),
+            )),
+            Err(e) => Some(rpc_error(id, "resume_pending", e)),
+        },
+
+        RpcCommand::ResetContext { id, note } => {
+            match session.reset_context(note.as_deref()).await {
+                Ok(()) => Some(rpc_success(
+                    id,
+                    "reset_context",
+                    Some(serde_json::json!({ "note": note })),
+                )),
+                Err(e) => Some(rpc_error(id, "reset_context", e)),
+            }
+        }
+
         RpcCommand::AbortBash { id } => {
             session.abort_bash();
             Some(rpc_success(id, "abort_bash", None))
@@ -174,6 +194,53 @@ pub async fn handle_command(
                     "followUp": follow_up,
                 })),
             ))
+        }
+
+        // 按 id 单条撤回（pi-rs 扩展）：成功时回传被撤回的队列项，
+        // 便于客户端把文本回填草稿。
+        RpcCommand::WithdrawSteering { id, queue_id } => {
+            match session.withdraw_steering(&queue_id).await {
+                Some(item) => Some(rpc_success(
+                    id,
+                    "withdraw_steering",
+                    Some(serde_json::json!({ "withdrawn": item })),
+                )),
+                None => Some(rpc_error(
+                    id,
+                    "withdraw_steering",
+                    format!("No queued steering message with id {queue_id}"),
+                )),
+            }
+        }
+
+        RpcCommand::WithdrawFollowUp { id, queue_id } => {
+            match session.withdraw_follow_up(&queue_id).await {
+                Some(item) => Some(rpc_success(
+                    id,
+                    "withdraw_follow_up",
+                    Some(serde_json::json!({ "withdrawn": item })),
+                )),
+                None => Some(rpc_error(
+                    id,
+                    "withdraw_follow_up",
+                    format!("No queued follow-up message with id {queue_id}"),
+                )),
+            }
+        }
+
+        RpcCommand::WithdrawQueueItem { id, queue_id } => {
+            match session.withdraw_queued(&queue_id).await {
+                Some(item) => Some(rpc_success(
+                    id,
+                    "withdraw_queue_item",
+                    Some(serde_json::json!({ "withdrawn": item })),
+                )),
+                None => Some(rpc_error(
+                    id,
+                    "withdraw_queue_item",
+                    format!("No queued message with id {queue_id}"),
+                )),
+            }
         }
 
         RpcCommand::Bash {

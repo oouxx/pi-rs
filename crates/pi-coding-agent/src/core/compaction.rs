@@ -231,6 +231,19 @@ pub fn session_entry_to_context_messages(entry: &SessionEntry) -> Vec<AgentMessa
                 timestamp: entry_timestamp_ms(timestamp),
             }]
         }
+        // 交接说明：新上下文的第一条用户消息（与压缩摘要同一惯例）。
+        SessionEntry::ContextReset {
+            note, timestamp, ..
+        } => note
+            .iter()
+            .map(|note| AgentMessage::User {
+                content: vec![pi_agent_core::pi_ai_types::ContentBlock::text(format!(
+                    "{}\n{note}",
+                    crate::core::session_manager::CONTEXT_HANDOFF_PREFIX
+                ))],
+                timestamp: entry_timestamp_ms(timestamp),
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }

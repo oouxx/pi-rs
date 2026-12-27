@@ -33,6 +33,17 @@ pub struct DispatchBeforeAgentStartParams<'a> {
     pub ext_ctx: &'a ExtensionContext,
 }
 
+/// Parameters for `dispatch_tool_call`.
+pub struct DispatchToolCallParams<'a> {
+    pub registry: &'a ExtensionRegistry,
+    pub ctx: &'a BeforeToolCallContext,
+    pub ext_ctx: &'a ExtensionContext,
+    /// 本轮 run 的 abort 信号（`true` = 已中止）。转发给每个
+    /// `before_tool_call` handler，使阻塞等待人工审批的 hook 能被
+    /// Stop 直接唤醒。
+    pub signal: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
 /// Parameters for `dispatch_input`.
 pub struct DispatchInputParams<'a> {
     pub registry: &'a ExtensionRegistry,
@@ -95,13 +106,22 @@ pub fn tool_call_payload(ctx: &BeforeToolCallContext) -> serde_json::Value {
 /// Returns `Some(BeforeToolCallResult)` when an extension blocks the call
 /// or modifies the arguments.
 pub async fn dispatch_tool_call(
-    registry: &ExtensionRegistry,
-    ctx: &BeforeToolCallContext,
-    ext_ctx: &ExtensionContext,
+    params: DispatchToolCallParams<'_>,
 ) -> Option<BeforeToolCallResult> {
+    let DispatchToolCallParams {
+        registry,
+        ctx,
+        ext_ctx,
+        signal,
+    } = params;
     let result = registry
         .hook_runner()
-        .run_before_tool_call(ctx.tool_call.name.clone(), ctx.args.clone(), ext_ctx)
+        .run_before_tool_call(
+            ctx.tool_call.name.clone(),
+            ctx.args.clone(),
+            ext_ctx,
+            signal,
+        )
         .await;
     match result {
         crate::core::extensions::HookResult::Cancel(reason) => Some(BeforeToolCallResult {
@@ -109,6 +129,15 @@ pub async fn dispatch_tool_call(
             reason: Some(reason),
             modified_args: None,
             terminate: None,
+        }),
+        crate::core::extensions::HookResult::Blocked(block) => Some(BeforeToolCallResult {
+            block: true,
+            reason: Some(block.reason),
+            modified_args: None,
+            // `terminate: true` only when the hook asked for it; `false` stays
+            // `None` so the batch rule (`all(terminate == Some(true))`) is
+            // unaffected by ordinary blocks.
+            terminate: block.terminate.then_some(true),
         }),
         crate::core::extensions::HookResult::Continue((_name, args)) => {
             // Check if args were modified by the hook chain
@@ -209,7 +238,7 @@ pub async fn dispatch_tool_result(
                 structured_content: None,
             })
         }
-        HookResult::Cancel(_) => None,
+        HookResult::Cancel(_) | HookResult::Blocked(_) => None,
     }
 }
 
@@ -232,7 +261,7 @@ pub async fn dispatch_context(
         .await;
     match result {
         HookResult::Continue(m) => m,
-        HookResult::Cancel(_) => messages.to_vec(),
+        HookResult::Cancel(_) | HookResult::Blocked(_) => messages.to_vec(),
     }
 }
 
@@ -276,7 +305,7 @@ pub async fn dispatch_message_end(
                 None
             }
         }
-        HookResult::Cancel(_) => None,
+        HookResult::Cancel(_) | HookResult::Blocked(_) => None,
     }
 }
 
@@ -298,7 +327,7 @@ pub async fn dispatch_before_provider_request(
         .await;
     match result {
         HookResult::Continue(modified) => Some(modified),
-        HookResult::Cancel(_) => None,
+        HookResult::Cancel(_) | HookResult::Blocked(_) => None,
     }
 }
 
@@ -365,6 +394,7 @@ pub async fn dispatch_session_before_compact(
             }
         }
         pi_extension_api::HookResult::Cancel(reason) => Err(reason),
+        pi_extension_api::HookResult::Blocked(block) => Err(block.reason),
     }
 }
 
@@ -515,7 +545,7 @@ pub async fn dispatch_before_agent_start(
         )
         .await;
     match result {
-        HookResult::Cancel(_) => BeforeAgentStartResult {
+        HookResult::Cancel(_) | HookResult::Blocked(_) => BeforeAgentStartResult {
             cancelled: true,
             system_prompt: params.system_prompt.to_string(),
             messages: None,
@@ -574,7 +604,8 @@ pub async fn dispatch_input(params: DispatchInputParams<'_>) -> InputEventResult
             });
             InputEventResult::Continue { text, images }
         }
-        crate::core::extensions::HookResult::Cancel(_reason) => InputEventResult::Handled,
+        crate::core::extensions::HookResult::Cancel(_)
+        | crate::core::extensions::HookResult::Blocked(_) => InputEventResult::Handled,
     }
 }
 
@@ -678,7 +709,7 @@ pub async fn dispatch_before_provider_headers(
         .await;
     match result {
         HookResult::Continue(h) => h,
-        HookResult::Cancel(_) => HashMap::new(),
+        HookResult::Cancel(_) | HookResult::Blocked(_) => HashMap::new(),
     }
 }
 

@@ -182,6 +182,16 @@ TS `9e05370b2` 的 transcript system/tool 变更已在当前 `.version` 基准�
 | ---------------------- | ---------- | ------------- | -------- | -------- |
 | `interactive.rs`/`agent_session.rs:interpret_user_bash_result` | `UserBashEventResult` 可为 `{ operations: BashOperations }`（自定义 exec 路由）或 `{ result }`；两者恰好一个 | Rust 接受 `{ result }`；`{ operations }` 一律返回 `Err`（fail-closed，不回落本地执行） | Rust 扩展为程序化注册，`operations` 是一个含 `exec` 函数的 JS 对象，无法用 `serde_json::Value` 表示；保留 fail-closed 语义避免静默回落本地 | 已确认保留 |
 
+## 宿主向 PI-RS 能力（2026-12-27，下游宿主需求）
+
+TS 原版没有以下能力，均为**纯增量**（不改变既有 API/事件字段语义）：
+
+| 位置（文件:行/函数名） | 原 TS 行为 | Rust 实际行为 | 修改原因 | 确认状态 |
+| ---------------------- | ---------- | ------------- | -------- | -------- |
+| 队列项单条撤回（`agent_session.rs:withdraw_steering/withdraw_follow_up/withdraw_queued`、`PendingQueueItem`、`QueueUpdate` 新增 `steeringItems`/`followUpItems`；核心侧见 `pi-agent-core/DEVIATIONS.md` #8） | 队列只有 `getSteeringMessages()`/`getFollowUpMessages()` 文本数组 + `clearAllQueues()` 整队清空，`queue_update` 事件不带 id | 队列项带稳定 id（`steer-N`/`follow-up-N`）；按 id 撤回单条并返回被撤回项；`queue_update` 追加带 id 的项数组；`clear_all_queue_items()` 给出带 id 的清空结果 | 下游宿主（Durable GUI）需要排队 chips 的"× 撤回"以及 Stop 后把被撤回输入回填草稿 | 已确认保留 |
+| 上下文 reset / handoff（`agent_session.rs:reset_context`、`session_manager.rs:SessionEntry::ContextReset`/`append_context_reset`、`AgentSessionEvent::ContextReset`；核心侧见 `pi-agent-core/DEVIATIONS.md` #9） | 只有 `/compact`（摘要后继续）与 `navigateTree`（会话树内移动），没有"带交接说明开新上下文"的原语 | `reset_context(note)` 追加 `context_reset` 会话条目（JSONL 耐久）并重建模型上下文：之前的内容全部出上下文，`note` 以 `[Context Handoff]\n…` 作为新上下文第一条用户消息；恢复会话按会话投影重建，所以重开也从同一新上下文开始；run/压缩进行中拒绝；待发送队列不动 | 下游宿主需要"新建上下文并交接"、长会话主动换上下文 | 已确认保留 |
+| 崩溃续跑（`agent_session.rs:pending_run_state/repair_pending_tool_calls/resume_pending`、`session_manager.rs:open_exclusive/open_read_only/is_writable`） | 会话只是 JSONL 事件流，无 run/task 状态机与检查点，崩溃后无 `resume()` 语义，同一会话可被多个进程同时写 | `pending_run_state()` 从持久 transcript 推断悬空工具调用与"是否需要继续"（每个工具轮边界的消息本身已落盘，不需要额外检查点条目）；`repair_pending_tool_calls()` 给悬空调用补 `is_error` 工具结果（**不重跑**工具）；`resume_pending()` 修补后继续跑到 settled 并返回 `ResumeReport`；`open_exclusive()` 用 `<session>.lock` 的 `flock` 独占锁提供单写者语义，`open_read_only()` 不抢锁且永不落盘 | 下游宿主做 worker-per-session：崩溃后接着跑、且两个 worker 不会互相覆盖同一个会话 | 已确认保留 |
+
 ## 剩余已知差距（2026-10-26 收口清单）
 
 以下是复核后**仍然存在**、且已登记的差距（不是 bug，是有意/未排期）；每条都能在这里找到

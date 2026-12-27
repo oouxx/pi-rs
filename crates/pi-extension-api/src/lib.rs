@@ -15,9 +15,9 @@ use serde_json::Value;
 
 pub use hook::{
     ArgumentCompletionsFn, AutocompleteItem, CommandRegistration, CommandRegistry, FlagRegistry,
-    HookHandler, HookResult, HookRunner, McpServerRegistration, RegisteredCommand, RegisteredFlag,
-    RegisteredShortcut, RegisteredTool, SessionBeforeCompactEvent, SessionBeforeCompactResult,
-    ShortcutRegistry, ToolRegistry,
+    HookBlock, HookHandler, HookResult, HookRunner, McpServerRegistration, RegisteredCommand,
+    RegisteredFlag, RegisteredShortcut, RegisteredTool, SessionBeforeCompactEvent,
+    SessionBeforeCompactResult, ShortcutRegistry, ToolRegistry,
 };
 pub use source_info::{
     create_builtin_source_info, create_source_info, create_synthetic_source_info, SourceInfo,

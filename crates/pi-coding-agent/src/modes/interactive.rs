@@ -2010,8 +2010,8 @@ fn login_providers_for(
 /// 消费匹配与 QueueUpdate 事件准确。
 #[derive(Clone)]
 struct QueueMirrors {
-    steering: Arc<std::sync::Mutex<Vec<String>>>,
-    follow_up: Arc<std::sync::Mutex<Vec<String>>>,
+    steering: Arc<std::sync::Mutex<Vec<crate::core::agent_session::PendingQueueItem>>>,
+    follow_up: Arc<std::sync::Mutex<Vec<crate::core::agent_session::PendingQueueItem>>>,
 }
 
 // ============================================================================
@@ -2402,6 +2402,12 @@ async fn enqueue_queued(
         content: vec![pi_agent_core::pi_ai_types::ContentBlock::text(text.clone())],
         timestamp,
     };
+    // 入队拿到稳定 id 后再镜像，保证镜像项与 agent 队列项的 id/顺序一致。
+    let id = if steer {
+        agent_handle.steer(message).await
+    } else {
+        agent_handle.follow_up(message).await
+    };
     {
         let mut mirror = if steer {
             mirrors
@@ -2414,12 +2420,7 @@ async fn enqueue_queued(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        mirror.push(text);
-    }
-    if steer {
-        agent_handle.steer(message).await;
-    } else {
-        agent_handle.follow_up(message).await;
+        mirror.push(crate::core::agent_session::PendingQueueItem { id, text });
     }
     if !agent_handle.is_streaming().await {
         let _ = cmd_tx.send(AgentCmd::RunSettledContinuations);
@@ -4056,6 +4057,7 @@ pub async fn run_interactive_mode(mut session: AgentSession) -> i32 {
                     AgentSessionEvent::QueueUpdate {
                         steering,
                         follow_up,
+                        ..
                     } => Some(pi_tui::Msg::SetPendingQueues {
                         steering,
                         follow_up,

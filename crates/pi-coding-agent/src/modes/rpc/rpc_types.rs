@@ -74,6 +74,31 @@ pub enum RpcCommand {
         id: Option<String>,
     },
 
+    /// Withdraw one queued steering message by its stable id (pi-rs
+    /// extension; the id comes from a `queue_update` event's `steeringItems`).
+    #[serde(rename_all = "camelCase")]
+    WithdrawSteering {
+        #[serde(default)]
+        id: Option<String>,
+        queue_id: String,
+    },
+
+    /// Withdraw one queued follow-up message by its stable id.
+    #[serde(rename_all = "camelCase")]
+    WithdrawFollowUp {
+        #[serde(default)]
+        id: Option<String>,
+        queue_id: String,
+    },
+
+    /// Withdraw one queued message from either queue by its stable id.
+    #[serde(rename_all = "camelCase")]
+    WithdrawQueueItem {
+        #[serde(default)]
+        id: Option<String>,
+        queue_id: String,
+    },
+
     /// Start a new session
     #[serde(rename_all = "camelCase")]
     NewSession {
@@ -175,6 +200,22 @@ pub enum RpcCommand {
         #[serde(default)]
         id: Option<String>,
         enabled: bool,
+    },
+
+    /// Repair + continue a run that was interrupted by a crash (pi-rs
+    /// extension, see `AgentSession::resume_pending`).
+    ResumePending {
+        #[serde(default)]
+        id: Option<String>,
+    },
+
+    /// Start a fresh context in the same session, optionally seeded with a
+    /// handoff note (pi-rs extension, see `AgentSession::reset_context`).
+    ResetContext {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
     },
 
     /// Compact the session

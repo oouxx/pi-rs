@@ -564,3 +564,18 @@ CLI/RPC/interactive 都直接用 `AgentSession`（不走 runtime），因此这�
 | `grep` context 非 UTF-8 | `readFile(..., "utf-8")` lossy 解码（U+FFFD） | `fs::read` + `from_utf8_lossy` | 是（2026-11-10） | #250 |
 | prompt template 60 字符描述 | UTF-16 `slice(0,60)` / `.length` | `truncate_utf16` / `utf16_len` | 是（2026-11-10） | #252 |
 | slash 命令 | `/settings` 面板、`/resume` 选择器、`/import`、`/debug`、`/session` | `/settings` 打开交互设置选择器、`/resume` 打开会话选择器；`/import` 加载 JSONL；`/debug`/`/session` 输出实际信息 | 是（选择器子集见 DEVIATIONS #39） | `/changelog`/`/hotkeys`/`/bug` 按用户要求删除；TUI 组件级简化见 DEVIATIONS |
+
+## 宿主向扩展（pi-rs 新增，2026-12-27）
+
+除注明外，以下 API / 事件均为 TS 原版没有的**增量**，不改变既有行为。
+
+| 行为场景 | TS 版本行为 | Rust 版本行为 | 是否一致 | 差异原因（如有） |
+| -------- | ----------- | ------------- | -------- | ---------------- |
+| 队列项稳定 id | `getSteeringMessages()`/`getFollowUpMessages()` 返回 `string[]`，只能 `clearAllQueues()` 整队清空 | `get_steering_items()`/`get_follow_up_items()` 返回 `PendingQueueItem { id, text }`；`steer()`/`follow_up()` 入队时由 agent 分配 id（`steer-N` / `follow-up-N`）；`get_steering_messages()`/`get_follow_up_messages()` 仍返回纯文本数组 | 是（增量） | 见 `pi-agent-core/DEVIATIONS.md` #8 / 根 `DEVIATIONS.md`「队列项单条撤回」 |
+| 单条撤回 | 无对应能力 | `withdraw_steering(id)` / `withdraw_follow_up(id)` / `withdraw_queued(id)` → `Option<PendingQueueItem>`（队列里没有该 id 时 `None`）；撤下的项从 agent 队列与会话镜像同时移除并重发 `queue_update`；`clear_all_queue_items()` 返回带 id 的清空结果（`clear_all_queues()` 不变） | 是（增量） | 同 |
+| `queue_update` 事件形状 | `{ type: "queue_update", steering: string[], followUp: string[] }` | 在同名字段之外追加 `steeringItems` / `followUpItems`: `{ id, text }[]`（顺序与文本数组一一对应） | 是（增量字段） | 既有字段与顺序不变，旧消费者不受影响 |
+| 审批 gate 的 abort 信号 | `tool_call` handler 拿到 `signal` | `dispatcher::DispatchToolCallParams { registry, ctx, ext_ctx, signal }` + `run_before_tool_call(.., signal)`，把 run 的 abort 信号转给 `before_tool_call` | 是（增量参数） | 见 `pi-extension-api/CONTRACT_ALIGNMENT.md` |
+| 上下文 reset / handoff | 无（只有 `/compact` 摘要与 `navigateTree`） | `reset_context(note: Option<&str>)`：追加 `context_reset` 会话条目（JSONL 耐久），丢弃其之前的模型上下文，`note` 以 `[Context Handoff]\n…` 作为新上下文第一条用户消息；发 `contextReset` 事件；run/压缩进行中拒绝；队列保留。恢复会话时 `load_messages_from_session()` 走会话投影，所以重开也从同一新上下文开始 | 是（增量） | 根 `DEVIATIONS.md`「上下文 reset / handoff」 |
+| 崩溃续跑 | 无（会话只是 JSONL 事件流，崩溃后无 run 状态机 / resume） | `pending_run_state() -> PendingRunState { danglingToolCalls, needsContinuation }`（从 transcript 推断，每个工具轮边界的消息本身已落盘）；`repair_pending_tool_calls()` 给悬空调用补 `is_error` 工具结果（不重跑工具）；`resume_pending() -> ResumeReport { repairedToolCalls, continued }` 修补后继续跑到 settled | 是（增量） | 根 `DEVIATIONS.md`「崩溃续跑」 |
+| 单写者 + 只读打开 | 无锁，两个进程可以同时写同一个会话文件 | `SessionManager::open_exclusive(path, ..) -> Result<Self, String>`（`<session>.lock` 上 `flock` 独占锁，进程退出自动释放）；`open_read_only(..)` 不抢锁、永不落盘；`is_writable()` 查询 | 是（增量） | 同 |
+| 会话投影恢复 | `buildSessionContext()` 得到模型上下文 | `load_messages_from_session()` 改用 `build_session_projection()`（此前往返只扫 `Message` 条目，会忽略压缩摘要与边界，并把已出上下文的历史拉回来），投影里的纯字符串 `content` 归一化成文本块后反序列化 | 是（对齐 TS） | 顺带修复：压缩摘要 / `context_edit` / `context_reset` 在重开会话时都会正确生效 |

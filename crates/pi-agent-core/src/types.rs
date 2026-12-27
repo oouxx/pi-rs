@@ -404,6 +404,42 @@ pub enum QueueMode {
     OneAtATime,
 }
 
+/// 队列项的稳定 id（入队时分配，出队/撤回前不变）。
+///
+/// 形状为 `<kind>-<seq>`（`steer-3` / `follow-up-2`），故同一次运行内
+/// steering 与 follow-up 的 id 不会撞车，调用方不需要自己维护名字空间。
+pub type QueueItemId = String;
+
+/// 队列项属于哪个队列。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueKind {
+    Steering,
+    FollowUp,
+}
+
+impl QueueKind {
+    /// 该类队列的 id 前缀。
+    #[must_use]
+    pub fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Steering => "steer",
+            Self::FollowUp => "follow-up",
+        }
+    }
+}
+
+/// 队列里一条待发送消息：稳定 id + 所属队列 + 消息本体。
+///
+/// 对应 TS 只存消息本身的 `_steeringMessages` / `_followUpMessages`；
+/// 这里是 pi-rs 的扩展（见 DEVIATIONS.md），支撑按 id 单条撤回。
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    pub id: QueueItemId,
+    pub kind: QueueKind,
+    pub message: AgentMessage,
+}
+
 #[derive(Debug, Clone)]
 pub struct BeforeToolCallResult {
     pub block: bool,

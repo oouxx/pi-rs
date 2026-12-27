@@ -224,6 +224,151 @@ fn notify_session_listeners(batch: Vec<AgentSessionEventListener>, event: AgentS
     }
 }
 
+/// 被中断的工具调用补上的错误结果文本。
+pub const INTERRUPTED_TOOL_RESULT_TEXT: &str =
+    "Tool execution was interrupted: the process stopped before this tool returned a result.";
+
+/// transcript 里一条没等到结果的工具调用。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingToolCall {
+    pub id: String,
+    pub name: String,
+}
+
+/// transcript 里未完成的 run 状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRunState {
+    /// 没等到工具结果的调用（崩溃发生在工具执行中）。
+    pub dangling_tool_calls: Vec<PendingToolCall>,
+    /// 上下文末尾需要继续请求模型（停在用户消息或工具结果上）。
+    pub needs_continuation: bool,
+}
+
+impl PendingRunState {
+    /// 是否存在需要恢复的未完成工作。
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        !self.dangling_tool_calls.is_empty() || self.needs_continuation
+    }
+}
+
+/// [`AgentSession::resume_pending`] 的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeReport {
+    /// 被补上 error 结果的悬空工具调用。
+    pub repaired_tool_calls: Vec<PendingToolCall>,
+    /// 是否接着把 run 跑到了 settled。
+    pub continued: bool,
+}
+
+/// 从 transcript 推断未完成的 run：最后一条 assistant 请求的工具调用里没有
+/// 对应 `toolResult` 的就是悬空的；末尾停在用户消息/工具结果上则需要继续。
+fn pending_run_state_from_messages(messages: &[AgentMessage]) -> PendingRunState {
+    let Some(assistant_index) = messages
+        .iter()
+        .rposition(|m| matches!(m, AgentMessage::Assistant { .. }))
+    else {
+        return PendingRunState {
+            dangling_tool_calls: Vec::new(),
+            needs_continuation: matches!(
+                messages.last(),
+                Some(AgentMessage::User { .. } | AgentMessage::ToolResult { .. })
+            ),
+        };
+    };
+
+    let calls: Vec<PendingToolCall> = match &messages[assistant_index] {
+        AgentMessage::Assistant { content, .. } => content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolCall { id, name, .. } => Some(PendingToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let answered: std::collections::HashSet<&str> = messages[assistant_index + 1..]
+        .iter()
+        .filter_map(|m| match m {
+            AgentMessage::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let dangling_tool_calls: Vec<PendingToolCall> = calls
+        .into_iter()
+        .filter(|call| !answered.contains(call.id.as_str()))
+        .collect();
+    PendingRunState {
+        dangling_tool_calls,
+        needs_continuation: matches!(
+            messages.last(),
+            Some(AgentMessage::User { .. } | AgentMessage::ToolResult { .. })
+        ),
+    }
+}
+
+/// 把会话投影里的消息 JSON 反序列化成 `AgentMessage`。
+///
+/// 投影允许 `content` 是纯字符串（压缩摘要、branch 摘要、交接说明、
+/// 文本型 custom message），而 `AgentMessage::User` 要的是内容块数组；
+/// 不归一化的话这些消息会在恢复会话时被默默丢掉。
+fn agent_message_from_projection(mut value: serde_json::Value) -> Option<AgentMessage> {
+    let role = value.get("role").and_then(|r| r.as_str()).unwrap_or("");
+    if role == "user" {
+        if let Some(text) = value.get("content").and_then(|c| c.as_str()) {
+            let text = text.to_string();
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "content".to_string(),
+                    serde_json::json!([{"type": "text", "text": text}]),
+                );
+            }
+        }
+    }
+    // `AgentMessage::User` 带 `timestamp` 字段，投影里的摘要/交接消息可以
+    // 不带（对齐 TS `buildSessionContext` 的消息形状），缺失时补 0。
+    if value.get("timestamp").is_none() {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("timestamp".to_string(), serde_json::json!(0));
+        }
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// 构造 `queue_update` 事件：同时带 TS 兼容的纯文本数组与带稳定 id 的项。
+fn queue_update_event(
+    steering: &[PendingQueueItem],
+    follow_up: &[PendingQueueItem],
+) -> AgentSessionEvent {
+    AgentSessionEvent::QueueUpdate {
+        steering: steering.iter().map(|item| item.text.clone()).collect(),
+        follow_up: follow_up.iter().map(|item| item.text.clone()).collect(),
+        steering_items: steering.to_vec(),
+        follow_up_items: follow_up.to_vec(),
+    }
+}
+
+/// 从一条消息里拼出文本内容（撤回未经过镜像的队列项时用）。
+fn agent_message_text(message: &AgentMessage) -> String {
+    match message {
+        AgentMessage::User { content, .. } => content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
 fn emit_session_event(
     listeners: &Arc<std::sync::Mutex<SessionListenerRegistry>>,
     event: AgentSessionEvent,
@@ -566,10 +711,21 @@ pub enum AgentSessionEvent {
     },
     // ── Session-specific events ──
     AgentSettled,
+    /// 新上下文已开启（pi-rs 扩展，见 [`AgentSession::reset_context`]）。
+    /// `note` 是已写入新上下文的交接说明。
+    #[serde(rename_all = "camelCase")]
+    ContextReset {
+        note: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
     QueueUpdate {
+        /// 队列文本（对齐 TS `queue_update` 的 `steering` / `followUp`）。
         steering: Vec<String>,
         follow_up: Vec<String>,
+        /// 带稳定 id 的队列项（pi-rs 扩展）：UI 用 `id` 调
+        /// [`AgentSession::withdraw_queued`] 撤回单条。
+        steering_items: Vec<PendingQueueItem>,
+        follow_up_items: Vec<PendingQueueItem>,
     },
     CompactionStart {
         reason: CompactionReason,
@@ -642,9 +798,20 @@ pub enum AgentSessionEvent {
 /// Listener function for agent session events.
 pub type AgentSessionEventListener = Arc<dyn Fn(AgentSessionEvent) + Send + Sync>;
 
+/// 队列里的一条待发送输入：稳定 id + 文本。
+///
+/// `id` 由 [`Agent`]（pi-agent-core）在入队时分配，入队到发送/撤回前不变，
+/// 是排队 chips 上“× 撤回”和 Stop 后回填草稿的句柄。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQueueItem {
+    pub id: String,
+    pub text: String,
+}
+
 /// 队列镜像句柄（与 [`AgentSession`] 的 steering/follow-up 镜像共享同一
 /// Arc），供 TUI 按键时刻无锁入队。
-pub type QueueMirrorHandle = Arc<std::sync::Mutex<Vec<String>>>;
+pub type QueueMirrorHandle = Arc<std::sync::Mutex<Vec<PendingQueueItem>>>;
 
 /// 无锁压缩中止句柄（对齐 TS `session.abortCompaction()`）：压缩运行在持有
 /// session tokio 锁的后台任务里，经命令通道中止会排在锁后面永远执行不到；
@@ -841,9 +1008,9 @@ pub struct AgentSession {
     /// Notifier for idle detection (wakes wait_for_idle callers).
     idle_notify: Arc<Notify>,
     /// Tracks pending steering messages for UI display. Removed when delivered.
-    steering_messages: Arc<std::sync::Mutex<Vec<String>>>,
+    steering_messages: Arc<std::sync::Mutex<Vec<PendingQueueItem>>>,
     /// Tracks pending follow-up messages for UI display. Removed when delivered.
-    follow_up_messages: Arc<std::sync::Mutex<Vec<String>>>,
+    follow_up_messages: Arc<std::sync::Mutex<Vec<PendingQueueItem>>>,
     /// Pending next-turn messages (custom messages queued for next prompt()),
     /// matching TS `_pendingNextTurnMessages`.
     pending_next_turn_messages: Arc<std::sync::Mutex<Vec<AgentMessage>>>,
@@ -1887,12 +2054,17 @@ impl AgentSession {
             options.extension_registry.as_ref().map(|registry| {
                 let before_reg = Arc::clone(registry);
                 let before_ctx = Arc::clone(&shared_ext_ctx);
-                let before: BeforeToolCallFn = Arc::new(move |ctx, _signal| {
+                let before: BeforeToolCallFn = Arc::new(move |ctx, signal| {
                     let reg = Arc::clone(&before_reg);
                     let ctx_ref = Arc::clone(&before_ctx);
                     Box::pin(async move {
                         crate::core::extensions::dispatcher::dispatch_tool_call(
-                            &reg, &ctx, &ctx_ref,
+                            crate::core::extensions::dispatcher::DispatchToolCallParams {
+                                registry: &reg,
+                                ctx: &ctx,
+                                ext_ctx: &ctx_ref,
+                                signal,
+                            },
                         )
                         .await
                     })
@@ -2756,11 +2928,14 @@ impl AgentSession {
                     // 同步入队（settled 时队列空闲；极端竞争下 try_lock 失败
                     // 则丢弃——下一轮延续会重新评估）。
                     if let Ok(mut q) = agent_for_queue.follow_up_queue_try_lock() {
+                        let id = q.enqueue(message);
                         follow_up_mirror
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(content.clone());
-                        q.enqueue(message);
+                            .push(PendingQueueItem {
+                                id,
+                                text: content.clone(),
+                            });
                     }
                 });
             // 会话 custom entry 通道（对齐原版 sessionManager 的
@@ -3086,36 +3261,44 @@ impl AgentSession {
                             .collect::<Vec<&str>>()
                             .join("");
                         if !message_text.is_empty() {
-                            // Check steering queue first
-                            let (steer_idx, evt) = {
+                            // 入队消息被发送：从镜像里移除最前面的同文本项
+                            // （对齐 TS 的文本匹配；镜像与队列都是 FIFO，同
+                            // 文本项先入先出，所以 id 的对应关系不会错位）。
+                            // steering 优先，其次 follow-up。
+                            let consumed = {
                                 let mut steer = steering
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let idx = steer.iter().position(|m| m == &message_text);
-                                if let Some(idx) = idx {
-                                    steer.remove(idx);
+                                match steer.iter().position(|m| m.text == message_text) {
+                                    Some(idx) => {
+                                        steer.remove(idx);
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            };
+                            let consumed = consumed || {
+                                let mut follow = follow_up
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                match follow.iter().position(|m| m.text == message_text) {
+                                    Some(idx) => {
+                                        follow.remove(idx);
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            };
+                            if consumed {
+                                let evt = {
+                                    let steer = steering
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     let follow = follow_up
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let evt = AgentSessionEvent::QueueUpdate {
-                                        steering: steer.clone(),
-                                        follow_up: follow.clone(),
-                                    };
-                                    (Some(idx), evt)
-                                } else {
-                                    (
-                                        None,
-                                        AgentSessionEvent::QueueUpdate {
-                                            steering: steer.clone(),
-                                            follow_up: follow_up
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .clone(),
-                                        },
-                                    )
-                                }
-                            };
-                            if steer_idx.is_some() {
+                                    queue_update_event(&steer, &follow)
+                                };
                                 let batch: Vec<_> = {
                                     let l = listeners
                                         .lock()
@@ -3123,35 +3306,6 @@ impl AgentSession {
                                     l.iter().cloned().collect()
                                 };
                                 notify_session_listeners(batch, evt);
-                            } else {
-                                // Check follow-up queue
-                                let evt = {
-                                    let mut follow = follow_up
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let follow_idx = follow.iter().position(|m| m == &message_text);
-                                    if let Some(idx) = follow_idx {
-                                        follow.remove(idx);
-                                        let steer = steering
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        Some(AgentSessionEvent::QueueUpdate {
-                                            steering: steer.clone(),
-                                            follow_up: follow.clone(),
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some(evt) = evt {
-                                    let batch: Vec<_> = {
-                                        let l = listeners
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        l.iter().cloned().collect()
-                                    };
-                                    notify_session_listeners(batch, evt);
-                                }
                             }
                         }
                     }
@@ -3528,8 +3682,6 @@ impl AgentSession {
     /// Load messages from the session manager's file entries into
     /// the agent's in-memory state. Called after restoring from a JSONL file.
     pub async fn load_messages_from_session(&self) -> usize {
-        use crate::core::session_manager::SessionEntry;
-
         let agent_messages = {
             let mgr = self
                 .session_manager
@@ -3538,15 +3690,13 @@ impl AgentSession {
             if mgr.get_session_file().is_none() {
                 return 0;
             }
-            mgr.get_entries()
-                .iter()
-                .filter_map(|entry| {
-                    if let SessionEntry::Message { message, .. } = entry {
-                        serde_json::from_value(message.clone()).ok()
-                    } else {
-                        None
-                    }
-                })
+            // 用会话投影重建模型上下文（对齐 TS `buildSessionContext()`）：
+            // 压缩摘要、context_edit 和 context_reset 边界都会体现在这里，
+            // 直接扫 Message 条目会把已经出上下文的历史又拉回来。
+            mgr.build_session_projection()
+                .messages
+                .into_iter()
+                .filter_map(agent_message_from_projection)
                 .collect::<Vec<AgentMessage>>()
         };
         let count = agent_messages.len();
@@ -3554,6 +3704,124 @@ impl AgentSession {
             self.agent.set_initial_messages(agent_messages).await;
         }
         count
+    }
+
+    // =========================================================================
+    // Crash Recovery（崩溃续跑）
+    // =========================================================================
+
+    /// 从持久化的 transcript 推断中断 run 的待办：哪些工具调用没等到结果，
+    /// 以及上下文是否停在需要继续请求模型的位置。
+    ///
+    /// 每个工具轮边界都是耐久的（assistant 消息带工具调用先落盘，每条工具
+    /// 结果完成即追加），所以不需要额外检查点条目：跟末尾一比就能知道
+    /// run 停在哪里。
+    pub async fn pending_run_state(&self) -> PendingRunState {
+        self.agent
+            .with_state(|state| pending_run_state_from_messages(&state.messages))
+            .await
+    }
+
+    /// 给悬空的工具调用补一条 `is_error` 工具结果（不重跑工具本身：崩溃时
+    /// 无法知道它有没有副作用）。返回被修补的调用列表。
+    ///
+    /// 每条补上的结果都会落盘并发 `message_start` / `message_end` 事件。
+    pub async fn repair_pending_tool_calls(&self) -> Vec<PendingToolCall> {
+        let dangling = self.pending_run_state().await.dangling_tool_calls;
+        if dangling.is_empty() {
+            return dangling;
+        }
+        for call in &dangling {
+            let message = AgentMessage::ToolResult {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                content: vec![ContentBlock::text(INTERRUPTED_TOOL_RESULT_TEXT)],
+                details: serde_json::Value::Object(Default::default()),
+                is_error: true,
+                usage: None,
+                timestamp: chrono::Utc::now().timestamp_millis(),
+            };
+            self.get_session_manager()
+                .append_message(serde_json::to_value(&message).unwrap_or_default());
+            self._emit(AgentSessionEvent::MessageStart {
+                message: message.clone(),
+            });
+            self._emit(AgentSessionEvent::MessageEnd { message });
+        }
+        // 让内存上下文与落盘一致（补上的 error 结果要在里面）。
+        self.refresh_context().await;
+        dangling
+    }
+
+    /// 恢复被崩溃/强杀打断的 run：修补悬空的工具调用，然后接着跑一轮到
+    /// settled（返回时 run 已结束）。
+    ///
+    /// 已完整的会话（停在 assistant 上且无异常）直接返回空报告。
+    pub async fn resume_pending(&self) -> Result<ResumeReport, String> {
+        if self.is_streaming().await {
+            return Err("Cannot resume while a run is active.".to_string());
+        }
+        if self.is_compacting() {
+            return Err("Cannot resume while compaction is in progress.".to_string());
+        }
+        let state = self.pending_run_state().await;
+        if !state.has_pending_work() {
+            return Ok(ResumeReport::default());
+        }
+        let repaired = self.repair_pending_tool_calls().await;
+        self.continue_interrupted_run().await?;
+        Ok(ResumeReport {
+            repaired_tool_calls: repaired,
+            continued: true,
+        })
+    }
+
+    /// 跑一轮 continuation（续跑被打断的 run），带完整的会话层簿记：
+    /// run-active 标志、模型/鉴权预检、post-run 处理与 settled 延续。
+    async fn continue_interrupted_run(&self) -> Result<(), String> {
+        // 与 prompt() 一样先做模型/鉴权预检，错误信息才可读。
+        let model = self.agent.model().await;
+        if model.id.is_empty() {
+            return Err(
+                crate::core::auth_guidance::format_no_model_selected_message(
+                    &crate::config::get_docs_path().to_string_lossy(),
+                ),
+            );
+        }
+        match self.model_registry.get_api_key_and_headers(&model).await {
+            Ok(r) if !r.ok => {
+                return Err(if self.model_registry.is_using_oauth(&model) {
+                    format!(
+                        "Authentication failed for \"{}\". Credentials may have expired or network is unavailable. Run '/login {}' to re-authenticate.",
+                        model.provider, model.provider
+                    )
+                } else {
+                    crate::core::auth_guidance::format_no_api_key_found_message(
+                        &model.provider,
+                        &crate::config::get_docs_path().to_string_lossy(),
+                    )
+                });
+            }
+            Err(e) => return Err(format!("Auth check failed: {e}")),
+            _ => {}
+        }
+        *self
+            .is_agent_run_active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.agent_run_abort_requested
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let result = self.agent.continue_run().await.map_err(|e| e.to_string());
+        // 与 prompt() 尾部一致：post-run（retry/压缩）→ flush → settled 延续。
+        loop {
+            if !self._handle_post_agent_run().await {
+                break;
+            }
+        }
+        self._flush_pending_bash_messages().await;
+        self._flush_pending_custom_messages().await;
+        self.run_settled_continuations().await;
+        result.map(|_| ())
     }
 
     pub async fn get_system_prompt(&self) -> String {
@@ -3740,10 +4008,13 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_branch(None);
 
-        // Find the latest compaction entry
-        let latest_compaction_idx = branch_entries
-            .iter()
-            .rposition(|e| matches!(e, SessionEntry::Compaction { .. }));
+        // Find the latest context boundary (compaction or context reset)
+        let latest_compaction_idx = branch_entries.iter().rposition(|e| {
+            matches!(
+                e,
+                SessionEntry::Compaction { .. } | SessionEntry::ContextReset { .. }
+            )
+        });
 
         if let Some(compaction_idx) = latest_compaction_idx {
             // Check if there's a valid assistant usage after the compaction boundary
@@ -4104,14 +4375,30 @@ impl AgentSession {
     }
 
     pub fn get_steering_messages(&self) -> Vec<String> {
+        self.get_steering_items()
+            .into_iter()
+            .map(|item| item.text)
+            .collect()
+    }
+
+    /// Get pending follow-up messages (read-only), matching TS getFollowUpMessages().
+    pub fn get_follow_up_messages(&self) -> Vec<String> {
+        self.get_follow_up_items()
+            .into_iter()
+            .map(|item| item.text)
+            .collect()
+    }
+
+    /// 待发送 steering 项（稳定 id + 文本），供 UI 渲染可撤回的 chips。
+    pub fn get_steering_items(&self) -> Vec<PendingQueueItem> {
         self.steering_messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Get pending follow-up messages (read-only), matching TS getFollowUpMessages().
-    pub fn get_follow_up_messages(&self) -> Vec<String> {
+    /// 待发送 follow-up 项（稳定 id + 文本）。
+    pub fn get_follow_up_items(&self) -> Vec<PendingQueueItem> {
         self.follow_up_messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6380,6 +6667,46 @@ References are relative to {}.
     }
 
     // =========================================================================
+    // Context Handoff / Reset
+    // =========================================================================
+
+    /// 开启新上下文（pi-rs 扩展，对膔 Durable 的 reset + handoff）：
+    /// 之后的模型请求不再看到之前的对话，只留下 system 基线加可选交接
+    /// 说明 `note`（作为新上下文的第一条用户消息）。
+    ///
+    /// 与会话文件的一致性：写入一条 `context_reset` 条目，所以重新打开
+    /// 会话（包括崩溃后重建）会从同一个新上下文开始；旧条目仍留在 JSONL
+    /// 里供审阅/分支。
+    ///
+    /// 拒绝在 run 进行中或压缩进行中调用（先 abort / 等 settled）；队列里
+    /// 待发的输入保留不动。
+    pub async fn reset_context(&self, note: Option<&str>) -> Result<(), String> {
+        if self.is_streaming().await || self.is_compacting() {
+            return Err(
+                "Cannot reset the context while a run or compaction is in progress. Wait for the run to settle (or abort it) first."
+                    .to_string(),
+            );
+        }
+        let handoff = note.map(|note| AgentMessage::User {
+            content: vec![ContentBlock::text(format!(
+                "{}\n{note}",
+                crate::core::session_manager::CONTEXT_HANDOFF_PREFIX
+            ))],
+            timestamp: chrono::Utc::now().timestamp_millis(),
+        });
+        // 先换内存里的上下文：被拒（run 抢跑）时不该已经往会话文件里写了边界。
+        self.agent.reset_messages(handoff).await?;
+        self.session_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append_context_reset(note);
+        self._emit(AgentSessionEvent::ContextReset {
+            note: note.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    // =========================================================================
     // Tree Navigation
     // =========================================================================
 
@@ -6599,38 +6926,44 @@ References are relative to {}.
     /// `_queueSteer`, which receives pre-expanded text and skips the extension
     /// command check — the caller has already handled commands).
     async fn _queue_steer(&self, text: &str, images: Option<Vec<ContentBlock>>) {
-        // Mirror the queued message for pendingMessageCount / getSteeringMessages
-        // / QueueUpdate events (matching TS _queueSteer which pushes to
-        // `_steeringMessages` and emits a queue update).
-        self.steering_messages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(text.to_string());
-        self._emit_queue_update();
         let timestamp = chrono::Utc::now().timestamp_millis();
         let mut content = vec![ContentBlock::text(text)];
         if let Some(imgs) = images {
             content.extend(imgs);
         }
         let message = AgentMessage::User { content, timestamp };
-        self.agent.steer(message).await;
+        // 入队先拿 id，再镜像：镜像与队列的顺序/ id 始终一致。
+        // （镜像供 pendingMessageCount / getSteeringMessages / QueueUpdate
+        // 事件使用，对齐 TS _queueSteer 推入 `_steeringMessages` 并发队列更新。）
+        let id = self.agent.steer(message).await;
+        self.steering_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(PendingQueueItem {
+                id,
+                text: text.to_string(),
+            });
+        self._emit_queue_update();
     }
 
     /// Internal: enqueue an already-expanded follow-up message (matching TS
     /// `_queueFollowUp`).
     async fn _queue_follow_up(&self, text: &str, images: Option<Vec<ContentBlock>>) {
-        self.follow_up_messages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(text.to_string());
-        self._emit_queue_update();
         let timestamp = chrono::Utc::now().timestamp_millis();
         let mut content = vec![ContentBlock::text(text)];
         if let Some(imgs) = images {
             content.extend(imgs);
         }
         let message = AgentMessage::User { content, timestamp };
-        self.agent.follow_up(message).await;
+        let id = self.agent.follow_up(message).await;
+        self.follow_up_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(PendingQueueItem {
+                id,
+                text: text.to_string(),
+            });
+        self._emit_queue_update();
     }
 
     /// Throw if the text is an extension command (cannot be queued), matching
@@ -6664,6 +6997,18 @@ References are relative to {}.
     /// Clear all queued messages, matching original clearAllQueues().
     /// Returns the cleared messages, matching TS clearQueue().
     pub async fn clear_all_queues(&self) -> (Vec<String>, Vec<String>) {
+        let (steering, follow_up) = self.clear_all_queue_items().await;
+        (
+            steering.into_iter().map(|item| item.text).collect(),
+            follow_up.into_iter().map(|item| item.text).collect(),
+        )
+    }
+
+    /// 清空两个队列并返回被清出的项（带稳定 id）。
+    ///
+    /// Stop 后回填草稿的宿主可以用它把被撤回的输入连同 id 一起取回；
+    /// 旧的 [`Self::clear_all_queues`] 只是它的纯文本投影。
+    pub async fn clear_all_queue_items(&self) -> (Vec<PendingQueueItem>, Vec<PendingQueueItem>) {
         let steering = self
             .steering_messages
             .lock()
@@ -6679,6 +7024,58 @@ References are relative to {}.
         self.agent.clear_all_queues().await;
         self._emit_queue_update();
         (steering, follow_up)
+    }
+
+    /// 按 id 撤回一条待发送的 steering 消息，返回被撤回的队列项。
+    ///
+    /// 队列项不存在（已发送/已被撤回/ id 不属 steering）时返回 `None`。
+    /// 可在 run 进行中调用（不经过 agent 的 tool/run 锁）。
+    pub async fn withdraw_steering(&self, id: &str) -> Option<PendingQueueItem> {
+        let message = self.agent.withdraw_steering(id).await?;
+        let item = self.take_mirror_item(id, &self.steering_messages, &message);
+        self._emit_queue_update();
+        Some(item)
+    }
+
+    /// 按 id 撤回一条待发送的 follow-up 消息。
+    pub async fn withdraw_follow_up(&self, id: &str) -> Option<PendingQueueItem> {
+        let message = self.agent.withdraw_follow_up(id).await?;
+        let item = self.take_mirror_item(id, &self.follow_up_messages, &message);
+        self._emit_queue_update();
+        Some(item)
+    }
+
+    /// 按 id 撤回任意队列里的待发送消息（id 自带队列前缀，见
+    /// [`PendingQueueItem`]）。
+    pub async fn withdraw_queued(&self, id: &str) -> Option<PendingQueueItem> {
+        let withdrawn = self.agent.withdraw_queued(id).await?;
+        let mirror = match withdrawn.kind {
+            pi_agent_core::types::QueueKind::Steering => &self.steering_messages,
+            pi_agent_core::types::QueueKind::FollowUp => &self.follow_up_messages,
+        };
+        let item = self.take_mirror_item(id, mirror, &withdrawn.message);
+        self._emit_queue_update();
+        Some(item)
+    }
+
+    /// 从镜像里移除已撤回的项；镜像里没有（扩展直接入队、未经镜像）时用
+    /// 消息文本重建一个返回值。
+    fn take_mirror_item(
+        &self,
+        id: &str,
+        mirror: &Arc<std::sync::Mutex<Vec<PendingQueueItem>>>,
+        message: &AgentMessage,
+    ) -> PendingQueueItem {
+        let mut mirror = mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match mirror.iter().position(|item| item.id == id) {
+            Some(index) => mirror.remove(index),
+            None => PendingQueueItem {
+                id: id.to_string(),
+                text: agent_message_text(message),
+            },
+        }
     }
 
     /// Lock-free queue mirror handles for the interactive TUI: the command
@@ -6885,10 +7282,7 @@ References are relative to {}.
             .follow_up_messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self._emit(AgentSessionEvent::QueueUpdate {
-            steering: steering.clone(),
-            follow_up: follow_up.clone(),
-        });
+        self._emit(queue_update_event(&steering, &follow_up));
     }
 
     /// Dispatch the `agent_before_settle` boundary (TS `_runBeforeSettleBoundary`).

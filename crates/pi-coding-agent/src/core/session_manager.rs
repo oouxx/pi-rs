@@ -44,6 +44,10 @@ pub struct ForkOutcome {
     pub selected_text: Option<String>,
 }
 
+/// context reset 交接说明在新上下文里的消息前缀（与压缩摘要的
+/// `[Compaction Summary (...)]` 同一惯例）。
+pub const CONTEXT_HANDOFF_PREFIX: &str = "[Context Handoff]";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
@@ -177,6 +181,17 @@ pub enum SessionEntry {
         #[serde(default)]
         replacement: serde_json::Value,
     },
+    /// 上下文边界：其之前的内容不再进入模型上下文（pi-rs 扩展，见
+    /// DEVIATIONS.md）。`note` 是交接说明，作为新上下文的第一条用户消息。
+    #[serde(rename = "context_reset")]
+    ContextReset {
+        id: String,
+        #[serde(alias = "parent_id")]
+        parent_id: Option<String>,
+        timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     #[serde(rename = "label")]
     Label {
         id: String,
@@ -210,6 +225,7 @@ impl SessionEntry {
             | SessionEntry::Custom { id, .. }
             | SessionEntry::CustomMessage { id, .. }
             | SessionEntry::ContextEdit { id, .. }
+            | SessionEntry::ContextReset { id, .. }
             | SessionEntry::Label { id, .. }
             | SessionEntry::SessionInfo { id, .. } => id,
         }
@@ -226,6 +242,7 @@ impl SessionEntry {
             | SessionEntry::Custom { parent_id, .. }
             | SessionEntry::CustomMessage { parent_id, .. }
             | SessionEntry::ContextEdit { parent_id, .. }
+            | SessionEntry::ContextReset { parent_id, .. }
             | SessionEntry::Label { parent_id, .. }
             | SessionEntry::SessionInfo { parent_id, .. } => parent_id.as_deref(),
         }
@@ -242,6 +259,7 @@ impl SessionEntry {
             | SessionEntry::Custom { timestamp, .. }
             | SessionEntry::CustomMessage { timestamp, .. }
             | SessionEntry::ContextEdit { timestamp, .. }
+            | SessionEntry::ContextReset { timestamp, .. }
             | SessionEntry::Label { timestamp, .. }
             | SessionEntry::SessionInfo { timestamp, .. } => timestamp,
         }
@@ -873,6 +891,12 @@ fn add_ids_to_entry(entry: SessionEntry, id: &str, parent_id: Option<String>) ->
             target_id,
             replacement,
         },
+        SessionEntry::ContextReset { note, .. } => SessionEntry::ContextReset {
+            id: id.to_string(),
+            parent_id,
+            timestamp,
+            note,
+        },
         SessionEntry::SessionInfo { name, .. } => SessionEntry::SessionInfo {
             id: id.to_string(),
             parent_id,
@@ -995,6 +1019,17 @@ fn set_timestamp_on_entry(entry: SessionEntry, timestamp: &str) -> SessionEntry 
             target_id,
             replacement,
         },
+        SessionEntry::ContextReset {
+            id,
+            parent_id,
+            note,
+            ..
+        } => SessionEntry::ContextReset {
+            id,
+            parent_id,
+            timestamp: ts,
+            note,
+        },
         SessionEntry::Custom {
             id,
             parent_id,
@@ -1103,16 +1138,34 @@ pub(crate) fn build_context_entries_from_file(
 ) -> Vec<SessionEntry> {
     let path: Vec<&SessionEntry> = build_session_path(file_entries, by_id, leaf_id);
 
-    // Find the latest compaction entry
-    let compaction = path
+    // 最后一个上下文边界（压缩摘要或 context reset）之前的东西全部出上下文。
+    // 两者取最新的那一个：reset 之后的压缩照常生效，压缩之后又 reset 也会把
+    // 旧摘要一并丢弃。
+    let boundary = path
         .iter()
+        .enumerate()
         .rev()
-        .find(|e| matches!(e, SessionEntry::Compaction { .. }));
+        .find(|(_, e)| {
+            matches!(
+                e,
+                SessionEntry::Compaction { .. } | SessionEntry::ContextReset { .. }
+            )
+        })
+        .map(|(index, entry)| (index, *entry));
 
-    let compaction = match compaction {
-        Some(c) => c,
+    let (boundary_idx, compaction) = match boundary {
+        Some(found) => found,
         None => return path.into_iter().cloned().collect(),
     };
+
+    // reset 边界：丢弃它之前的一切（包括更早的压缩摘要），只留它自身与
+    // 它之后的条目。交接说明由 reset 条目自己投影成一条用户消息。
+    if matches!(compaction, SessionEntry::ContextReset { .. }) {
+        let mut context_entries: Vec<SessionEntry> = Vec::with_capacity(path.len() - boundary_idx);
+        context_entries.push(path[boundary_idx].clone());
+        context_entries.extend(path[boundary_idx + 1..].iter().map(|e| (*e).clone()));
+        return context_entries;
+    }
 
     let compaction_id = compaction.id();
     let compaction_idx = path.iter().position(|e| e.id() == compaction_id);
@@ -1182,6 +1235,21 @@ fn session_entry_to_value_messages(entry: &SessionEntry) -> Vec<serde_json::Valu
             "role": "user",
             "content": content,
         })],
+        // 交接说明作为新上下文的第一条用户消息（与压缩摘要同一惯例）。
+        SessionEntry::ContextReset {
+            note, timestamp, ..
+        } => note
+            .iter()
+            .map(|note| {
+                serde_json::json!({
+                    "role": "user",
+                    "content": format!("{CONTEXT_HANDOFF_PREFIX}\n{note}"),
+                    "timestamp": DateTime::parse_from_rfc3339(timestamp)
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or(0),
+                })
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1406,6 +1474,64 @@ pub trait ReadonlySessionManager {
     fn uses_default_session_dir(&self) -> bool;
 }
 
+/// 会话文件的独占写锁（`flock`，跨进程有效，进程退出/句柄关闭自动释放）。
+pub struct SessionWriteLock {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl SessionWriteLock {
+    /// 为会话文件取独占锁。`<session>.lock` 文件本身不存数据，只作为锁载体。
+    fn acquire(session_file: &Path) -> Result<Self, String> {
+        let path = session_lock_path(session_file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create session dir for lock: {e}"))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("Failed to open session lock {}: {e}", path.display()))?;
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| {
+            format!(
+                "Session {} is already open for writing by another process (lock {})",
+                session_file.display(),
+                path.display()
+            )
+        })?;
+        Ok(Self { file, path })
+    }
+
+    /// 锁文件路径（诊断信息用）。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SessionWriteLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+impl std::fmt::Debug for SessionWriteLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionWriteLock")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+/// 会话锁文件路径：`<session file>.lock`。
+fn session_lock_path(session_file: &Path) -> PathBuf {
+    let mut os = session_file.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
 pub struct SessionManager {
     session_id: String,
     session_file: Option<PathBuf>,
@@ -1422,6 +1548,8 @@ pub struct SessionManager {
     label_timestamps_by_id: HashMap<String, String>,
     leaf_id: Option<String>,
     last_run_prompt: Option<String>,
+    /// 单写者独占锁（`open_exclusive` 时持有；随 manager 释放）。
+    write_lock: Option<Arc<SessionWriteLock>>,
     /// Cached edit-aware projected context, keyed by
     /// `(file_entries.len(), leaf_id)` and cleared on wholesale replacement.
     projection_cache: std::sync::Mutex<
@@ -1473,6 +1601,7 @@ impl SessionManager {
             label_timestamps_by_id: HashMap::new(),
             leaf_id: None,
             last_run_prompt: None,
+            write_lock: None,
             projection_cache: std::sync::Mutex::new(None),
         };
 
@@ -1523,6 +1652,38 @@ impl SessionManager {
         mgr
     }
 
+    /// 以单写者语义打开会话文件：先拿独占锁（`flock`，进程退出自动释放），
+    /// 拿不到就报错——同一个会话同时只能有一个写入者（worker-per-session 的
+    /// 前提）。读历史/给 UI 看用 [`Self::open_read_only`]，它不抢锁。
+    pub fn open_exclusive(
+        path: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Result<Self, String> {
+        let resolved = PathBuf::from(config::resolve_path(path));
+        let lock = SessionWriteLock::acquire(&resolved)?;
+        let mut mgr = Self::open(path, session_dir, cwd_override);
+        mgr.write_lock = Some(Arc::new(lock));
+        Ok(mgr)
+    }
+
+    /// 只读打开：能读历史、能跑只读查询，但永不落盘，也不抢写锁
+    /// （可与写者共存）。
+    pub fn open_read_only(
+        path: &str,
+        session_dir: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Self {
+        let mut mgr = Self::open(path, session_dir, cwd_override);
+        mgr.persist = false;
+        mgr
+    }
+
+    /// 本 manager 是否会把变更写回会话文件（`open_read_only` 为 `false`）。
+    pub fn is_writable(&self) -> bool {
+        self.persist
+    }
+
     /// In-memory clone used to preview boundary drafts without committing them
     /// (TS `_createBoundaryPreviewManager`). The clone never persists.
     pub fn preview_clone(&self) -> SessionManager {
@@ -1539,6 +1700,7 @@ impl SessionManager {
             label_timestamps_by_id: self.label_timestamps_by_id.clone(),
             leaf_id: self.leaf_id.clone(),
             last_run_prompt: self.last_run_prompt.clone(),
+            write_lock: None,
             projection_cache: std::sync::Mutex::new(None),
         }
     }
@@ -1984,6 +2146,27 @@ impl SessionManager {
         self.leaf_id = Some(id.clone());
         self.persist_entry_str(&json);
         Ok(id)
+    }
+
+    /// 追加一条 context reset 条目：它之前的条目不再进入模型上下文，
+    /// `note`（交接说明）作为新上下文的第一条用户消息。
+    ///
+    /// 返回新条目 id。
+    pub fn append_context_reset(&mut self, note: Option<&str>) -> String {
+        let id = generate_id(&self.by_id);
+        let entry = SessionEntry::ContextReset {
+            id: id.clone(),
+            parent_id: self.leaf_id.clone(),
+            timestamp: Utc::now().to_rfc3339(),
+            note: note.map(str::to_string),
+        };
+        let json = serde_json::to_string(&entry).unwrap_or_default();
+        let index = self.file_entries.len();
+        self.file_entries.push(FileEntry::Entry(entry));
+        self.by_id.insert(id.clone(), index);
+        self.leaf_id = Some(id.clone());
+        self.persist_entry_str(&json);
+        id
     }
 
     pub fn append_branch_summary(
@@ -2432,6 +2615,9 @@ impl SessionManager {
                     ref mut parent_id, ..
                 }
                 | SessionEntry::ContextEdit {
+                    ref mut parent_id, ..
+                }
+                | SessionEntry::ContextReset {
                     ref mut parent_id, ..
                 }
                 | SessionEntry::SessionInfo {
@@ -3388,6 +3574,120 @@ mod tests {
 
     fn new_test_manager(dir: &tempfile::TempDir) -> SessionManager {
         SessionManager::new("/tmp/test", dir.path().to_str().unwrap(), None, false, None)
+    }
+
+    /// context reset 是模型上下文边界：之前的对话出上下文，交接说明作为
+    /// 新上下文的第一条用户消息；之后再追加的消息照常接在后面。
+    #[test]
+    fn test_context_reset_drops_prior_context_and_projects_handoff_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = new_test_manager(&dir);
+        mgr.append_message(serde_json::json!({
+            "role": "user",
+            "content": "old question"
+        }));
+        mgr.append_message(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "old answer"}]
+        }));
+        assert_eq!(mgr.build_context().messages.len(), 2);
+
+        let first_reset = mgr.append_context_reset(Some("continue with task B"));
+        let ctx = mgr.build_context();
+        assert_eq!(ctx.messages.len(), 1, "only the handoff note survives");
+        assert_eq!(ctx.messages[0]["role"], "user");
+        assert_eq!(
+            ctx.messages[0]["content"],
+            serde_json::json!("[Context Handoff]\ncontinue with task B")
+        );
+
+        mgr.append_message(serde_json::json!({
+            "role": "user",
+            "content": "new question"
+        }));
+        let ctx = mgr.build_context();
+        assert_eq!(
+            ctx.messages
+                .iter()
+                .map(|m| m["content"].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                serde_json::json!("[Context Handoff]\ncontinue with task B"),
+                serde_json::json!("new question"),
+            ]
+        );
+
+        // 第二次 reset（无交接说明）把上一次的交接说明也一起丢出上下文。
+        let second_reset = mgr.append_context_reset(None);
+        assert_ne!(first_reset, second_reset);
+        let ctx = mgr.build_context();
+        assert!(ctx.messages.is_empty(), "got {:?}", ctx.messages);
+    }
+
+    /// reset 与压缩取最新的边界：压缩之后再 reset，旧摘要也不再进上下文。
+    #[test]
+    fn test_context_reset_after_compaction_discards_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = new_test_manager(&dir);
+        mgr.append_message(serde_json::json!({"role": "user", "content": "a"}));
+        let kept = mgr.append_message(serde_json::json!({"role": "user", "content": "b"}));
+        mgr.append_compaction("summary of a and b", Some(&kept), 100, None, None, None);
+        let compacted = mgr.build_context();
+        assert!(
+            compacted.messages.iter().any(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("summary of a and b"))),
+            "compaction summary is in context: {:?}",
+            compacted.messages
+        );
+
+        mgr.append_context_reset(Some("handoff"));
+        let ctx = mgr.build_context();
+        assert_eq!(ctx.messages.len(), 1);
+        assert_eq!(
+            ctx.messages[0]["content"],
+            serde_json::json!("[Context Handoff]\nhandoff")
+        );
+    }
+
+    /// 条目写盘后重读：投影里只有新上下文（重新打开会话不会把旧历史拉回来）。
+    #[test]
+    fn test_context_reset_survives_session_file_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("reset.jsonl");
+        let mut mgr = SessionManager::new(
+            "/tmp/test",
+            dir.path().to_str().unwrap(),
+            Some(&session_file.to_string_lossy()),
+            true,
+            None,
+        );
+        mgr.append_message(serde_json::json!({"role": "user", "content": "old"}));
+        mgr.append_message(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "old answer"}]
+        }));
+        mgr.append_context_reset(Some("handoff"));
+        mgr.append_message(serde_json::json!({"role": "user", "content": "new"}));
+        mgr.append_message(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "new answer"}]
+        }));
+        let path = mgr.get_session_file().expect("persisted session file");
+
+        let reopened = SessionManager::open(&path.to_string_lossy(), None, None);
+        let messages = reopened.build_session_projection().messages;
+        let contents: Vec<serde_json::Value> =
+            messages.iter().map(|m| m["content"].clone()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                serde_json::json!("[Context Handoff]\nhandoff"),
+                serde_json::json!("new"),
+                serde_json::json!([{"type": "text", "text": "new answer"}]),
+            ],
+            "reopening resumes from the reset boundary, not the dropped history"
+        );
     }
 
     #[test]

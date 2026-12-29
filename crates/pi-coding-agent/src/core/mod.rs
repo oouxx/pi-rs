@@ -47,6 +47,7 @@ pub mod settings_manager;
 pub mod skills;
 pub mod slash_commands;
 pub mod source_info;
+pub mod subagent_runner;
 pub mod system_prompt;
 pub mod telemetry;
 pub mod timings;

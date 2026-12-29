@@ -43,6 +43,7 @@
 | 被信号杀死时的退出码 | `proc.on("close", code => resolve(code ?? 0))`，`code` 为 null 时按 0 | 同左（`status.code().unwrap_or(0)`），失败判定交给 `stopReason` | 对齐原版 | 已对齐 |
 | 子进程 stderr 保留量 | 无上限字符串拼接，读到流结束 | 持续读到 **EOF**（正常情况子进程退出即返回），只保留前 256KB（超出丢弃并附 `[stderr truncated]`）；只有在孙进程仍持有写端的病态情况下最多等 2s 后放弃（原版只在 `close` 事件上 resolve，同样不等流结束） | 子进程刷日志时原版会无限吃内存；上限不影响正常诊断（失败原因在开头） | 已确认保留 |
 | 超时 | 无（只有 abort） | 无（此前 pi-rs 自造的 300s 硬超时 + `timeoutSeconds` 参数已删除） | 完全对齐原版 | 已对齐 |
+| 执行器注入（`src/subagent/runner.rs`、`SubagentExtension::with_runner`） | 固定 spawn `pi --mode json` 子进程，无执行器注入点 | 默认仍是 `ProcessSubagentRunner`（行为不变）；新增 `SubagentRunner` trait + `SubagentRunSpec`/`SubagentRunContext`/`SubagentRunOutput`/`BoxedSubagentRunner`，`SubagentExtension::with_runner` 可注入进程内/测试执行器；`with_pi_binary` 改为构造 `ProcessSubagentRunner` | 宿主（GUI 等非单二进制场景）无法把 `current_exe()` 当 pi CLI，需要复用 single/parallel/chain、details、进度与截断，只替换单次执行 | 已确认保留（2026-12-29 用户要求支持 runner trait 注入） |
 
 ### 2026-10-26 删除的自造功能
 

@@ -7,8 +7,9 @@
 //!   - single：`{ agent, task }`
 //!   - parallel：`{ tasks: [{agent, task}] }`（上限 8 个任务，4 路并发）
 //!   - chain：`{ chain: [{agent, task}] }`（顺序执行，`{previous}` 代入上一步输出）
-//! - 每个子 agent 都是独立 `pi --mode json -p --no-session` 进程，解析其
-//!   JSONL 事件流（`message_end`）拿消息、usage、stopReason
+//! - 每个子 agent 默认由 [`ProcessSubagentRunner`] 起独立
+//!   `pi --mode json -p --no-session` 进程（解析 `message_end` JSONL），也可通过
+//!   [`SubagentExtension::with_runner`] 注入其他 [`SubagentRunner`]（如进程内 SDK）
 //! - **失败判定**：`exitCode != 0` 或 `stopReason ∈ {error, aborted}`
 //! - usage 聚合（turns / ↑in ↓out / cache / $cost / ctx）+ 每任务输出 50KB 上限
 //! - `onUpdate` 进度上报（每条子进程消息推一次 partial + details）
@@ -20,6 +21,7 @@
 //! `crates/pi-extensions/DEVIATIONS.md`。
 
 mod agents;
+mod runner;
 
 #[cfg(test)]
 mod tests;
@@ -32,12 +34,14 @@ use pi_extension_api::{
     ToolRenderBlock, ToolRenderContext, ToolRenderOutput, ToolRenderSpan, ToolTextStyle,
 };
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
 
 pub use agents::{
     discover_agents, find_agent, format_agent_list, AgentConfig, AgentDiscovery, AgentScope,
     AgentSource, PROJECT_CONFIG_DIR,
+};
+pub use runner::{
+    BoxedSubagentRunner, ProcessSubagentRunner, SubagentRunContext, SubagentRunFuture,
+    SubagentRunOutput, SubagentRunSpec, SubagentRunner,
 };
 
 /// 并行模式下单次调用允许的最大任务数（TS `MAX_PARALLEL_TASKS`）。
@@ -46,27 +50,33 @@ const MAX_PARALLEL_TASKS: usize = 8;
 const MAX_CONCURRENCY: usize = 4;
 /// 并行模式下单个任务回传给父模型的输出上限（TS `PER_TASK_OUTPUT_CAP`）。
 const PER_TASK_OUTPUT_CAP: usize = 50 * 1024;
-/// 子进程 stderr 的保留上限（继续读完但只留这么多，防止内存被日志吃满）。
-const MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// subagent 扩展。
+#[derive(Clone)]
 pub struct SubagentExtension {
-    /// 子 agent 用的 pi 二进制（默认当前可执行文件）。
-    pi_binary: String,
+    runner: BoxedSubagentRunner,
 }
 
 impl SubagentExtension {
+    /// 构造扩展，默认用 [`ProcessSubagentRunner`] 起 `pi --mode json` 子进程。
     #[must_use]
     pub fn new() -> Self {
         Self {
-            pi_binary: pi_invocation(),
+            runner: Arc::new(ProcessSubagentRunner::current_exe()),
         }
+    }
+
+    /// 注入子 agent 执行器（例如宿主提供的进程内 SDK runner）。
+    #[must_use]
+    pub fn with_runner(mut self, runner: BoxedSubagentRunner) -> Self {
+        self.runner = runner;
+        self
     }
 
     /// 指定子 agent 用的 pi 二进制（测试用假脚本）。
     #[must_use]
     pub fn with_pi_binary(mut self, binary: &str) -> Self {
-        self.pi_binary = binary.to_string();
+        self.runner = Arc::new(ProcessSubagentRunner::new(binary));
         self
     }
 }
@@ -347,14 +357,6 @@ fn parse_steps(value: Option<&Value>, mode: &str) -> Result<Vec<TaskStep>, Strin
                 .map_err(|reason| format!("Invalid {mode} step {}: {reason}.", index + 1))
         })
         .collect()
-}
-
-/// 子 agent 可执行文件：默认复用当前能执行 pi 的入口
-/// （TS `getPiInvocation` 的 Rust 版本——pi-rs 是单二进制，直接用自身路径）。
-fn pi_invocation() -> String {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "pi".to_string())
 }
 
 /// 工具描述里展示的用户 agent 目录（对齐 TS
@@ -853,7 +855,7 @@ impl SubagentExtension {
         let limit = MAX_CONCURRENCY.min(total);
 
         let spawn_task = |set: &mut tokio::task::JoinSet<(usize, SingleResult)>, index: usize| {
-            let pi_binary = self.pi_binary.clone();
+            let runner = self.clone();
             let cwd = cwd.to_string();
             let defaults = defaults.clone();
             let agents = Arc::clone(&agents);
@@ -862,7 +864,6 @@ impl SubagentExtension {
             let slots = Arc::clone(&slots);
             let project_dir = discovery.project_agents_dir.clone();
             set.spawn(async move {
-                let runner = SubagentExtension { pi_binary };
                 // 进度上报：把当前任务写回槽位并推送整体快照（对齐 TS
                 // `emitParallelUpdate`）。
                 let update_invocation = invocation.clone();
@@ -943,9 +944,7 @@ impl SubagentExtension {
 
     /// 跑一个子 agent（对齐 TS `runSingleAgent`）。
     ///
-    /// `invocation` 提供中止信号：Ctrl+C 时立刻杀掉子进程并把结果标记为
-    /// aborted（原版 `AbortSignal` → SIGTERM/SIGKILL 的等价物）。
-    /// `progress` 在每收到一条子进程消息后调用，用于 `onUpdate` 上报。
+    /// 编排与结果聚合在这里完成；单次执行交给注入的 [`SubagentRunner`]。
     #[allow(clippy::too_many_arguments)]
     async fn run_single_agent(
         &self,
@@ -979,191 +978,63 @@ impl SubagentExtension {
         };
 
         // TS 用 truthiness 判断 model：空字符串视为未指定，继承派发配置。
-        let model = agent.model.clone().filter(|model| !model.is_empty());
-        let inherits_dispatch_config = model.is_none();
-        let model = model.or_else(|| defaults.model.clone());
-        let mut result =
-            SingleResult::new(agent_name, agent.source.as_str(), task, model.clone(), step);
+        let model_override = agent.model.clone().filter(|model| !model.is_empty());
+        let inherits_dispatch_config = model_override.is_none();
+        let model = model_override.or_else(|| defaults.model.clone());
 
-        let mut args: Vec<String> = vec![
-            "--mode".to_string(),
-            "json".to_string(),
-            "-p".to_string(),
-            "--no-session".to_string(),
-        ];
-        if let Some(model) = &model {
-            args.push("--model".to_string());
-            args.push(model.clone());
-        }
-        if inherits_dispatch_config {
-            if let Some(level) = &defaults.thinking_level {
-                args.push("--thinking".to_string());
-                args.push(level.clone());
-            }
-        }
-        if let Some(tools) = agent.tools.as_ref().filter(|t| !t.is_empty()) {
-            args.push("--tools".to_string());
-            args.push(tools.join(","));
-        }
-        // 原版把 agent 正文写临时文件后走 `--append-system-prompt <path>`；
-        // pi-rs 的 `--append-prompt` 收字面文本，直接传正文（同样的语义）。
-        if !agent.system_prompt.trim().is_empty() {
-            args.push("--append-prompt".to_string());
-            args.push(agent.system_prompt.clone());
-        }
-        args.push(format!("Task: {task}"));
-
-        let effective_cwd = cwd.unwrap_or(default_cwd);
-        if !std::path::Path::new(effective_cwd).is_dir() {
-            result.exit_code = 1;
-            result.stderr = format!(
-                "Invalid cwd (not a directory): {effective_cwd} (binary: {})",
-                self.pi_binary
-            );
-            return result;
-        }
-
-        let mut command = Command::new(&self.pi_binary);
-        command.args(&args);
-        command.current_dir(effective_cwd);
-        command.stdin(std::process::Stdio::null());
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        // 没有 abort signal 可用（扩展 API 未暴露），task 被 drop 时杀掉子进程
-        // 是唯一的兜底，防孤儿进程。
-        command.kill_on_drop(true);
-
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                result.exit_code = 1;
-                result.stderr = format!(
-                    "Failed to spawn pi: {e} (binary: {}, cwd: {effective_cwd})",
-                    self.pi_binary
-                );
-                return result;
-            }
+        let spec = SubagentRunSpec {
+            agent: agent_name.to_string(),
+            task: task.to_string(),
+            cwd: cwd.unwrap_or(default_cwd).to_string(),
+            model: model.clone(),
+            thinking_level: if inherits_dispatch_config {
+                defaults.thinking_level.clone()
+            } else {
+                None
+            },
+            tools: agent.tools.clone().filter(|tools| !tools.is_empty()),
+            system_prompt: agent.system_prompt.clone(),
         };
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        // stderr 必须持续读走，否则子进程写满管道会阻塞；保留量设上限，避免
-        // 一个刷日志的子进程把内存吃满（原版是无上限字符串拼接）。
-        //
-        // 结果写进共享缓冲而不是让任务返回：子进程退出后孙进程可能仍持有
-        // 管道写端（例如子 agent 起过的 bash 留下的后台进程），等 EOF 会把
-        // 工具调用挂住——原版只在子进程 `close` 事件上 resolve，不等流结束。
-        let stderr_buf: Arc<std::sync::Mutex<String>> =
-            Arc::new(std::sync::Mutex::new(String::new()));
-        let stderr_sink = Arc::clone(&stderr_buf);
-        // 读到 EOF 时通知主任务（`Ok(0)`），这样正常结束就立刻返回 stderr，
-        // 只有孙进程还攥着写端的病态情况才靠超时兜底。
-        let (stderr_eof_tx, stderr_eof_rx) = tokio::sync::oneshot::channel::<()>();
-        let stderr_task = tokio::spawn(async move {
-            let mut collected: Vec<u8> = Vec::new();
-            if let Some(mut stderr) = stderr {
-                let mut chunk = [0u8; 8192];
-                loop {
-                    match stderr.read(&mut chunk).await {
-                        Ok(0) | Err(_) => {
-                            let _ = stderr_eof_tx.send(());
-                            break;
-                        }
-                        Ok(n) => {
-                            let room = MAX_STDERR_BYTES.saturating_sub(collected.len());
-                            collected.extend_from_slice(&chunk[..room.min(n)]);
-                            *stderr_sink
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                String::from_utf8_lossy(&collected).into_owned();
-                        }
-                    }
-                }
-            }
-            if collected.len() >= MAX_STDERR_BYTES {
-                stderr_sink
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push_str("\n[stderr truncated]");
-            }
-        });
-
-        let mut abort_rx = invocation.abort.clone();
-        let mut aborted = false;
-        if let Some(stdout) = stdout {
-            let mut lines = BufReader::new(stdout).lines();
-            loop {
-                let line = tokio::select! {
-                    biased;
-                    () = pi_extension_api::wait_aborted(&mut abort_rx) => {
-                        aborted = true;
-                        break;
-                    }
-                    next = lines.next_line() => match next {
-                        Ok(Some(line)) => line,
-                        // EOF / 读错误都结束循环（failed 判定看 exit code）
-                        Ok(None) | Err(_) => break,
-                    },
+        let progress_slot = Arc::new(std::sync::Mutex::new(SingleResult::new(
+            agent_name,
+            agent.source.as_str(),
+            task,
+            model.clone(),
+            step,
+        )));
+        let on_message = {
+            let slot = Arc::clone(&progress_slot);
+            let progress = progress.clone();
+            Arc::new(move |message: Value| {
+                let snapshot = {
+                    let mut current = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    absorb_message(&mut current, &message);
+                    current.clone()
                 };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+                if let Some(progress) = progress.as_ref() {
+                    progress(&snapshot);
                 }
-                let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                if event.get("type").and_then(Value::as_str) == Some("message_end") {
-                    if let Some(message) = event.get("message") {
-                        absorb_message(&mut result, message);
-                        if let Some(progress) = progress.as_ref() {
-                            progress(&result);
-                        }
-                    }
-                }
-            }
-        }
-
-        // stdout 可能先于进程退出到达 EOF。等待退出时仍要监听 abort，
-        // 否则子进程关闭 stdout 后会留下无法中止的等待窗口。
-        let status = if aborted || invocation.is_aborted() {
-            // 原版：`proc.kill("SIGTERM")`，5s 后 `SIGKILL`，然后抛
-            // "Subagent was aborted"。这里直接 SIGKILL（子进程没有需要优雅
-            // 收尾的状态），结果标记 aborted 让上层按失败处理。
-            aborted = true;
-            let _ = child.start_kill();
-            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            tokio::select! {
-                biased;
-                () = pi_extension_api::wait_aborted(&mut abort_rx) => {
-                    aborted = true;
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        child.wait(),
-                    )
-                    .await;
-                    None
-                }
-                status = child.wait() => status.ok(),
-            }
+            }) as Arc<dyn Fn(Value) + Send + Sync>
         };
-        // TS: `proc.on("close", code => resolve(code ?? 0))` —— 被信号杀死
-        // （code 为 null）时按 0 处理，失败判定交给 stopReason。
-        result.exit_code = status.and_then(|status| status.code()).unwrap_or(0);
-        // 子进程已退出：等 stderr 读到 EOF（正常情况立刻返回），最多 2s，
-        // 之后放弃——孙进程可能仍持有写端（原版只在 `close` 事件上 resolve，
-        // 也不等流结束）。
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stderr_eof_rx).await;
-        stderr_task.abort();
-        result.stderr = stderr_buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if aborted {
+        let context = SubagentRunContext::new(invocation.abort.clone(), on_message);
+        let output = self.runner.run(spec, context).await;
+
+        let mut result = SingleResult::new(agent_name, agent.source.as_str(), task, model, step);
+        for message in &output.messages {
+            absorb_message(&mut result, message);
+        }
+        result.exit_code = output.exit_code;
+        result.stderr = output.stderr;
+        if let Some(stop_reason) = output.stop_reason {
+            result.stop_reason = Some(stop_reason);
+        }
+        if let Some(error_message) = output.error_message {
+            result.error_message = Some(error_message);
+        }
+        if invocation.is_aborted() {
             result.stop_reason = Some("aborted".to_string());
             result.error_message = Some("Subagent was aborted".to_string());
         }

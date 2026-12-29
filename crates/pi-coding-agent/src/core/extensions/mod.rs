@@ -61,6 +61,27 @@ pub fn install_register_provider_hook(
 /// `extensionsEnabled` (settings.json).
 pub const BUILTIN_EXTENSION_IDS: [&str; 2] = ["subagent", "web_search"];
 
+/// 解析 `webSearch` 配置：显式 `deepSeek.apiKey` 优先，否则回退到
+/// runtime 的凭据解析（auth.json → models.json / 注册 provider → env）。
+pub(crate) fn resolve_web_search_config(
+    settings: &crate::core::settings_manager::SettingsManager,
+    model_registry: &crate::core::model_registry::ModelRegistry,
+) -> pi_extensions::web_search::WebSearchConfig {
+    let mut web_search = settings.get_web_search_config();
+    let configured_key = web_search
+        .deepseek
+        .as_ref()
+        .and_then(|deepseek| deepseek.api_key.as_deref())
+        // `${ENV}` / `!command` templates are resolved at use time.
+        .and_then(crate::core::resolve_config_value::resolve_config_value);
+    let api_key = configured_key.or_else(|| model_registry.get_api_key_for_provider("deepseek"));
+    web_search
+        .deepseek
+        .get_or_insert_with(Default::default)
+        .api_key = api_key;
+    web_search
+}
+
 /// 构造内置 Rust 扩展 registry（subagent + web_search）。
 ///
 /// `enable` 是 discovery 总开关（`--no-extensions`）：为 `false` 时返回
@@ -76,6 +97,10 @@ pub const BUILTIN_EXTENSION_IDS: [&str; 2] = ["subagent", "web_search"];
 /// （调用方已把 `ModelRuntime` 解析到的 DeepSeek 凭据填进 `deepseek.apiKey`），
 /// 两个工具的后端各自独立选择。
 ///
+/// `subagent` 默认使用 [`pi_extensions::subagent::ProcessSubagentRunner`]
+/// （`pi --mode json` 子进程）；需要进程内执行时用
+/// [`builtin_extension_registry_with_runner`] 注入执行器。
+///
 /// 全关时返回 `Some(空 registry)` 而非 `None`：discovery 仍然开着，只是没有
 /// 任何内置扩展。
 pub fn builtin_extension_registry(
@@ -84,16 +109,49 @@ pub fn builtin_extension_registry(
     web_search: &pi_extensions::web_search::WebSearchConfig,
     web_fetch: &pi_extensions::web_search::WebFetchConfig,
 ) -> Option<ExtensionRegistry> {
+    build_builtin_extension_registry(enable, enabled, web_search, web_fetch, None)
+}
+
+/// 与 [`builtin_extension_registry`] 相同，但把 `subagent` 扩展注入到指定
+/// 的 [`pi_extensions::subagent::SubagentRunner`]。
+///
+/// 宿主（例如 GUI）可用它把子 agent 改为进程内执行（如
+/// [`crate::core::subagent_runner::SdkSubagentRunner`]），而不复刻
+/// single/parallel/chain 编排与 `details` 结构。
+pub fn builtin_extension_registry_with_runner(
+    enable: bool,
+    enabled: &std::collections::HashMap<String, bool>,
+    web_search: &pi_extensions::web_search::WebSearchConfig,
+    web_fetch: &pi_extensions::web_search::WebFetchConfig,
+    subagent_runner: pi_extensions::subagent::BoxedSubagentRunner,
+) -> Option<ExtensionRegistry> {
+    build_builtin_extension_registry(
+        enable,
+        enabled,
+        web_search,
+        web_fetch,
+        Some(subagent_runner),
+    )
+}
+
+fn build_builtin_extension_registry(
+    enable: bool,
+    enabled: &std::collections::HashMap<String, bool>,
+    web_search: &pi_extensions::web_search::WebSearchConfig,
+    web_fetch: &pi_extensions::web_search::WebFetchConfig,
+    subagent_runner: Option<pi_extensions::subagent::BoxedSubagentRunner>,
+) -> Option<ExtensionRegistry> {
     if !enable {
         return None;
     }
     let is_enabled = |id: &str| enabled.get(id).copied().unwrap_or(false);
     let mut reg = ExtensionRegistry::new();
     if is_enabled("subagent") {
-        reg.register(
-            Box::new(pi_extensions::subagent::SubagentExtension::new()),
-            create_builtin_source_info("subagent"),
-        );
+        let extension = match subagent_runner {
+            Some(runner) => pi_extensions::subagent::SubagentExtension::new().with_runner(runner),
+            None => pi_extensions::subagent::SubagentExtension::new(),
+        };
+        reg.register(Box::new(extension), create_builtin_source_info("subagent"));
     }
     if is_enabled("web_search") {
         reg.register(

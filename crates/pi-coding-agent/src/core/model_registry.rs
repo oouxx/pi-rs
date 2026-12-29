@@ -327,8 +327,10 @@ impl ModelRegistry {
     }
 
     /// Create a new ModelRegistry with models from a specific models.json path.
-    /// Used by tests to avoid relying on environment variables.
-    #[cfg(test)]
+    ///
+    /// Unlike [`Self::new`], this does not read `models.json` from the global
+    /// agent directory, so embedders (and tests) can point at a custom agent
+    /// directory without touching process environment variables.
     pub fn new_with_models_path(builtin_models: Vec<Model>, models_path: &std::path::Path) -> Self {
         let mut models = builtin_models;
         let models_json_providers = Self::load_models_from_path(&mut models, models_path, None);

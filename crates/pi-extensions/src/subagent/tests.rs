@@ -1348,3 +1348,208 @@ sleep 30
     assert_eq!(details["mode"], "parallel");
     assert_eq!(details["results"][0]["stopReason"], "aborted");
 }
+
+/// 注入的 runner 拿到解析后的 spec，on_message 驱动进度，output 汇总进 details。
+struct FakeRunner {
+    spec: Arc<std::sync::Mutex<Option<SubagentRunSpec>>>,
+    messages: Vec<Value>,
+    output: SubagentRunOutput,
+}
+
+impl SubagentRunner for FakeRunner {
+    fn run(&self, spec: SubagentRunSpec, context: SubagentRunContext) -> SubagentRunFuture {
+        let spec_slot = Arc::clone(&self.spec);
+        let messages = self.messages.clone();
+        let output = self.output.clone();
+        Box::pin(async move {
+            *spec_slot.lock().unwrap() = Some(spec);
+            for message in &messages {
+                (context.on_message)(message.clone());
+            }
+            output
+        })
+    }
+}
+
+#[tokio::test]
+async fn injected_runner_receives_spec_and_reports_messages() {
+    let env = TestEnv::new(SUCCESS_PAYLOAD);
+    env.write_user_agent(
+        "worker",
+        "---\nname: worker\ndescription: Injected\ntools: read, grep\nmodel: child-model\n---\nPersona body.",
+    );
+    let first = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "half way"}],
+        "usage": {"input": 2, "output": 3, "totalTokens": 5, "cost": {"total": 0.1}},
+        "stopReason": "toolUse"
+    });
+    let second = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "done"}],
+        "usage": {"input": 4, "output": 5, "totalTokens": 9, "cost": {"total": 0.2}},
+        "stopReason": "stop"
+    });
+    let spec = Arc::new(std::sync::Mutex::new(None));
+    let runner = FakeRunner {
+        spec: Arc::clone(&spec),
+        messages: vec![first.clone(), second.clone()],
+        output: SubagentRunOutput {
+            messages: vec![first, second],
+            exit_code: 0,
+            stop_reason: Some("stop".to_string()),
+            ..Default::default()
+        },
+    };
+    let updates: Arc<std::sync::Mutex<Vec<ToolCallOutput>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&updates);
+    let on_update: pi_extension_api::ToolUpdateFn = Arc::new(move |output: ToolCallOutput| {
+        sink.lock().unwrap().push(output);
+    });
+    let invocation = ToolInvocation::new("call-1", None, on_update);
+
+    let out = SubagentExtension::new()
+        .with_runner(Arc::new(runner))
+        .handle_tool_call(
+            "subagent",
+            json!({ "agent": "worker", "task": "do it" }),
+            &env.ctx("cli"),
+            &invocation,
+        )
+        .await
+        .unwrap();
+
+    assert!(!out.is_error, "unexpected error: {out:?}");
+    assert_eq!(text_of(&out), "done");
+    let spec = spec.lock().unwrap().clone().expect("runner called");
+    assert_eq!(spec.agent, "worker");
+    assert_eq!(spec.task, "do it");
+    assert_eq!(spec.cwd, env.cwd.path().to_string_lossy());
+    assert_eq!(spec.model.as_deref(), Some("child-model"));
+    assert_eq!(spec.thinking_level, None);
+    assert_eq!(
+        spec.tools,
+        Some(vec!["read".to_string(), "grep".to_string()])
+    );
+    assert_eq!(spec.system_prompt, "Persona body.");
+
+    let details = out.details.unwrap();
+    assert_eq!(details["mode"], "single");
+    let result = &details["results"][0];
+    assert_eq!(result["agent"], "worker");
+    assert_eq!(result["agentSource"], "user");
+    assert_eq!(result["exitCode"], 0);
+    assert_eq!(result["stopReason"], "stop");
+    assert_eq!(result["model"], "child-model");
+    assert_eq!(result["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(result["usage"]["turns"], 2);
+    assert_eq!(result["usage"]["input"], 6);
+    assert_eq!(result["usage"]["output"], 8);
+    assert_eq!(result["usage"]["contextTokens"], 9);
+
+    let updates = updates.lock().unwrap();
+    assert_eq!(updates.len(), 2, "one update per on_message call");
+    assert_eq!(updates[0].content[0]["text"], "half way");
+    assert_eq!(updates[1].content[0]["text"], "done");
+    assert!(env.calls().is_empty(), "injected runner must not spawn pi");
+}
+
+/// 默认派发配置（模型/thinking）进入 spec，父级 abort 信号透传给 runner。
+struct AbortAwareRunner {
+    spec: Arc<std::sync::Mutex<Option<SubagentRunSpec>>>,
+    saw_abort: Arc<std::sync::Mutex<bool>>,
+}
+
+impl SubagentRunner for AbortAwareRunner {
+    fn run(&self, spec: SubagentRunSpec, context: SubagentRunContext) -> SubagentRunFuture {
+        let aborted = context.abort.as_ref().is_some_and(|rx| *rx.borrow());
+        let spec_slot = Arc::clone(&self.spec);
+        let saw_abort = Arc::clone(&self.saw_abort);
+        Box::pin(async move {
+            *spec_slot.lock().unwrap() = Some(spec);
+            *saw_abort.lock().unwrap() = aborted;
+            SubagentRunOutput::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn injected_runner_inherits_dispatch_config_and_abort_signal() {
+    let env = TestEnv::new(SUCCESS_PAYLOAD);
+    env.write_user_agent("worker", worker_agent());
+    let spec = Arc::new(std::sync::Mutex::new(None));
+    let saw_abort = Arc::new(std::sync::Mutex::new(false));
+    let runner = AbortAwareRunner {
+        spec: Arc::clone(&spec),
+        saw_abort: Arc::clone(&saw_abort),
+    };
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tx.send(true).unwrap();
+    let invocation = ToolInvocation::new("call-1", Some(rx), pi_extension_api::noop_tool_update());
+
+    let out = SubagentExtension::new()
+        .with_runner(Arc::new(runner))
+        .handle_tool_call(
+            "subagent",
+            json!({ "agent": "worker", "task": "t" }),
+            &env.ctx("cli"),
+            &invocation,
+        )
+        .await
+        .unwrap();
+
+    let spec = spec.lock().unwrap().clone().expect("runner called");
+    assert_eq!(spec.model.as_deref(), Some("anthropic/claude-parent"));
+    assert_eq!(spec.thinking_level.as_deref(), Some("high"));
+    assert!(
+        *saw_abort.lock().unwrap(),
+        "runner must see the abort receiver"
+    );
+    assert!(out.is_error);
+    assert_eq!(text_of(&out), "Agent aborted: Subagent was aborted");
+    let details = out.details.unwrap();
+    assert_eq!(details["results"][0]["stopReason"], "aborted");
+    assert_eq!(
+        details["results"][0]["errorMessage"],
+        "Subagent was aborted"
+    );
+}
+
+/// runner 的 exit_code/stderr 映射为失败结果。
+struct FailingRunner;
+
+impl SubagentRunner for FailingRunner {
+    fn run(&self, _spec: SubagentRunSpec, _context: SubagentRunContext) -> SubagentRunFuture {
+        Box::pin(async {
+            SubagentRunOutput {
+                exit_code: 1,
+                stderr: "boom".to_string(),
+                ..Default::default()
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn injected_runner_output_failure_fields_are_applied() {
+    let env = TestEnv::new(SUCCESS_PAYLOAD);
+    env.write_user_agent("worker", worker_agent());
+
+    let out = SubagentExtension::new()
+        .with_runner(Arc::new(FailingRunner))
+        .handle_tool_call(
+            "subagent",
+            json!({ "agent": "worker", "task": "t" }),
+            &env.ctx("cli"),
+            &ToolInvocation::noop(),
+        )
+        .await
+        .unwrap();
+
+    assert!(out.is_error);
+    assert_eq!(text_of(&out), "Agent failed: boom");
+    let details = out.details.unwrap();
+    assert_eq!(details["results"][0]["exitCode"], 1);
+    assert_eq!(details["results"][0]["stderr"], "boom");
+}

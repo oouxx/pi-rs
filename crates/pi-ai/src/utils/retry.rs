@@ -98,11 +98,16 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     // dropped network request as "fetch failed", which matches above; reqwest
     // reports the same class of failure as "error sending request for url
     // (...)" and hyper as "connection closed before message completed" /
-    // "error reading a body from connection". Without these, a transient
-    // network drop is classified as non-retryable and ends the agent run.
+    // "error reading a body from connection". A connection dropped *while
+    // reading the SSE body* surfaces as reqwest's `Kind::Decode` display text
+    // "error decoding response body" (TS/undici reports the same event as
+    // `TypeError: terminated`, which matches above). Without these, a
+    // transient network drop is classified as non-retryable and ends the
+    // agent run.
     "error sending request",
     "connection closed before message completed",
     "error reading a body from connection",
+    "error decoding response body",
     "getaddrinfo",
     "ENOTFOUND",
     "EAI_AGAIN",
@@ -361,6 +366,14 @@ mod tests {
         ));
         assert!(is_retryable_error_message(
             "error reading a body from connection"
+        ));
+        // A dropped SSE body read: reqwest reports it as `Kind::Decode`
+        // "error decoding response body" where TS/undici reports `TypeError:
+        // terminated` (session 01a22fa4-9f81-7940-8d89-1794caf8c349,
+        // 2026-12-01 04:48:18, which ended the run instead of auto-retrying).
+        assert!(is_retryable_error_message("error decoding response body"));
+        assert!(is_retryable_error_message(
+            "error decoding response body: connection closed before message completed"
         ));
         // Provider load/HTTP statuses added by the TS v0.87.1 list.
         assert!(is_retryable_error_message("520 Web server is down"));

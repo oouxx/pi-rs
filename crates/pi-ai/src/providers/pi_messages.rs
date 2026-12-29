@@ -1548,4 +1548,36 @@ mod abort_tests {
             other => panic!("expected Error(Aborted), got {other:?}"),
         }
     }
+
+    /// A signal that is already aborted before the request is sent must still
+    /// surface as `StopReason::Aborted`.
+    #[tokio::test]
+    async fn pre_aborted_signal_marks_error_as_aborted() {
+        let model = abort_test_model("127.0.0.1:1");
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let opts = StreamOptions {
+            api_key: Some("test-key".into()),
+            signal: Some(rx),
+            ..Default::default()
+        };
+        let mut stream = stream_pi_messages(&model, &context, Some(&opts));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("pre-aborted stream must finish promptly"))
+            .unwrap_or_else(|| panic!("stream must yield the terminal error event"));
+        match event {
+            AssistantMessageEvent::Error { reason, error } => {
+                assert_eq!(reason, StopReason::Aborted);
+                assert_eq!(error.stop_reason, StopReason::Aborted);
+                assert_eq!(error.error_message.as_deref(), Some("Request was aborted"));
+            }
+            other => panic!("expected Error(Aborted), got {other:?}"),
+        }
+        assert!(stream.next().await.is_none());
+    }
 }

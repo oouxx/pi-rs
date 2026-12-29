@@ -7091,12 +7091,47 @@ References are relative to {}.
         )
     }
 
-    /// Retry the last turn, matching original retry().
+    /// Retry the last turn, matching the retry path of the original.
     /// Returns the new messages on success.
+    ///
+    /// A failed/aborted run leaves its failure assistant message as the last
+    /// entry of `agent.state.messages`; `Agent::continue_run()` rejects a
+    /// transcript ending on an assistant message ("Cannot continue from
+    /// message role: assistant"). TS performs the same cleanup before
+    /// continuing: `_prepareRetry` → `_omitRecoveryAttempt` (omits the failed
+    /// attempt from the projection) → `_refreshFinalizedContext` (replaces
+    /// `agent.state.messages` with that projection) → `agent.continue()`
+    /// (`agent-session.ts` v0.87.1).
     pub async fn retry(
         &self,
     ) -> Result<Vec<AgentMessage>, Box<dyn std::error::Error + Send + Sync>> {
+        self.drop_failed_assistant_from_state().await;
         self.agent.continue_run().await
+    }
+
+    /// Drop a trailing failed/aborted assistant message from agent state
+    /// (kept in the session file for history), mirroring TS
+    /// `_omitRecoveryAttempt` / `_prepareRetry`. A completed assistant message
+    /// is left alone so `continue_run()` still refuses to continue past a
+    /// finished answer. Returns whether a message was dropped.
+    async fn drop_failed_assistant_from_state(&self) -> bool {
+        let mut msgs = self.agent.messages().await;
+        let failed = matches!(
+            msgs.last(),
+            Some(AgentMessage::Assistant {
+                stop_reason: Some(
+                    pi_agent_core::pi_ai_types::StopReason::Error
+                        | pi_agent_core::pi_ai_types::StopReason::Aborted
+                ),
+                ..
+            })
+        );
+        if !failed {
+            return false;
+        }
+        msgs.pop();
+        self.agent.set_initial_messages(msgs).await;
+        true
     }
 
     /// Abort in-progress retry, matching TS abortRetry().
@@ -9194,6 +9229,13 @@ mod tests {
     async fn build_settle_test_session(
         registry: Option<Arc<crate::core::extensions::ExtensionRegistry>>,
     ) -> AgentSession {
+        build_settle_test_session_with_stream(registry, None).await
+    }
+
+    async fn build_settle_test_session_with_stream(
+        registry: Option<Arc<crate::core::extensions::ExtensionRegistry>>,
+        stream_fn: Option<pi_agent_core::types::StreamFn>,
+    ) -> AgentSession {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap().to_string();
         let session_manager =
@@ -9248,7 +9290,7 @@ mod tests {
                 context_files: Vec::new(),
                 skills: Vec::new(),
                 session_name: None,
-                stream_fn: None,
+                stream_fn,
                 convert_to_llm: None,
                 initial_active_tool_names: None,
                 uses_default_tools: false,
@@ -10013,6 +10055,10 @@ mod tests {
             "error sending request for url (https://opencode.ai/zen/go/v1/chat/completions): \
              error trying to connect: connection closed before message completed"
         ));
+        // A connection dropped while reading the SSE body is reqwest's
+        // `Kind::Decode` "error decoding response body" (TS/undici reports
+        // the same event as `TypeError: terminated`, which its list matches).
+        assert!(is_retryable_error_message("error decoding response body"));
         // TS v0.87.1 patterns that the former duplicated agent list missed.
         assert!(is_retryable_error_message("520 Web server is down"));
         assert!(is_retryable_error_message(
@@ -10140,6 +10186,167 @@ mod tests {
         assert!(
             active.contains(&"deferred_tool".to_string()),
             "tool_search must activate the match: {active:?}"
+        );
+    }
+
+    /// A fake stream function that records every request context and finishes
+    /// with an empty successful assistant message.
+    fn recording_done_stream_fn(
+        seen: Arc<std::sync::Mutex<Vec<pi_agent_core::pi_ai_types::Context>>>,
+    ) -> pi_agent_core::types::StreamFn {
+        Arc::new(move |model, context, _thinking, _opts| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(context.clone());
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let _ = tx.send(pi_agent_core::pi_ai_types::AssistantMessageEvent::Done {
+                    reason: pi_agent_core::pi_ai_types::StopReason::Stop,
+                    message: pi_agent_core::pi_ai_types::AssistantMessage {
+                        provider_thinking_level: None,
+                        content: vec![],
+                        api: model.api.clone(),
+                        provider: model.provider.clone(),
+                        model: model.id.clone(),
+                        response_model: None,
+                        response_id: None,
+                        diagnostics: None,
+                        usage: pi_agent_core::pi_ai_types::Usage::default(),
+                        stop_reason: pi_agent_core::pi_ai_types::StopReason::Stop,
+                        error_message: None,
+                        raw_stop_reason: None,
+                        end_turn: None,
+                        timestamp: 0,
+                        deferred: None,
+                    },
+                });
+                Ok(Box::new(
+                    pi_agent_core::pi_ai::utils::event_stream::AssistantMessageEventStream::from_receiver(
+                        rx,
+                    ),
+                ) as pi_agent_core::pi_ai_types::StreamResponse)
+            })
+        })
+    }
+
+    fn user_agent_message(text: &str) -> pi_agent_core::types::AgentMessage {
+        pi_agent_core::types::AgentMessage::User {
+            content: vec![pi_agent_core::pi_ai_types::ContentBlock::text(text)],
+            timestamp: 1,
+        }
+    }
+
+    fn assistant_agent_message(
+        stop_reason: pi_agent_core::pi_ai_types::StopReason,
+        error_message: Option<&str>,
+    ) -> pi_agent_core::types::AgentMessage {
+        pi_agent_core::types::AgentMessage::Assistant {
+            content: vec![],
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            model: "test-model".into(),
+            usage: pi_agent_core::pi_ai_types::Usage::default(),
+            stop_reason: Some(stop_reason),
+            error_message: error_message.map(str::to_string),
+            timestamp: 2,
+        }
+    }
+
+    /// `AgentSession::retry()` must drop a trailing failed/aborted assistant
+    /// message before continuing. TS does the same before `agent.continue()`:
+    /// `_prepareRetry` → `_omitRecoveryAttempt` → `_refreshFinalizedContext`
+    /// replaces `agent.state.messages` with the projection that omits the
+    /// failed attempt. Without the drop, `Agent::continue_run()` rejects the
+    /// run with "Cannot continue from message role: assistant" — the state
+    /// every failed/aborted run leaves behind (session
+    /// 01a22fa4-9f81-7940-8d89-1794caf8c349, 2026-12-28 04:59:57).
+    #[tokio::test]
+    async fn retry_drops_trailing_failed_assistant_message() {
+        for stop_reason in [
+            pi_agent_core::pi_ai_types::StopReason::Error,
+            pi_agent_core::pi_ai_types::StopReason::Aborted,
+        ] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let session = build_settle_test_session_with_stream(
+                None,
+                Some(recording_done_stream_fn(Arc::clone(&seen))),
+            )
+            .await;
+            session
+                .agent
+                .set_initial_messages(vec![
+                    user_agent_message("hi"),
+                    assistant_agent_message(stop_reason.clone(), Some("Request was aborted")),
+                ])
+                .await;
+
+            let result = session.retry().await;
+            assert!(
+                result.is_ok(),
+                "retry must continue after a {stop_reason:?} assistant message: {result:?}"
+            );
+            let requests = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(requests.len(), 1, "retry must issue exactly one request");
+            let messages = session.agent.messages().await;
+            assert!(
+                !messages.iter().any(|m| matches!(
+                    m,
+                    pi_agent_core::types::AgentMessage::Assistant {
+                        stop_reason: Some(
+                            pi_agent_core::pi_ai_types::StopReason::Error
+                                | pi_agent_core::pi_ai_types::StopReason::Aborted
+                        ),
+                        ..
+                    }
+                )),
+                "the failed assistant message must be dropped from agent state: {messages:?}"
+            );
+        }
+    }
+
+    /// A *completed* assistant answer is not a failed attempt: `retry()` must
+    /// keep `continue_run()`'s guard (TS `Agent.continue()` throws the same
+    /// "Cannot continue from message role: assistant").
+    #[tokio::test]
+    async fn retry_keeps_completed_assistant_message_rejected() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = build_settle_test_session_with_stream(
+            None,
+            Some(recording_done_stream_fn(Arc::clone(&seen))),
+        )
+        .await;
+        session
+            .agent
+            .set_initial_messages(vec![
+                user_agent_message("hi"),
+                assistant_agent_message(pi_agent_core::pi_ai_types::StopReason::Stop, None),
+            ])
+            .await;
+
+        let error = session
+            .retry()
+            .await
+            .expect_err("a completed answer cannot be continued");
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot continue from message role: assistant"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            session.agent.messages().await.len(),
+            2,
+            "the completed transcript must be left alone"
+        );
+        assert!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "no request may be sent for a completed transcript"
         );
     }
 }

@@ -1134,8 +1134,23 @@ fn stream_anthropic_common(
         )
         .await;
         if let Err(e) = result {
+            // An abort before the request was built/streamed is still an abort:
+            // TS wraps the whole stream attempt in one try/catch and sets
+            // `stopReason = signal.aborted ? "aborted" : "error"`, so the
+            // pre-request abort check must mark `Aborted` too (matching
+            // `stream_pi_messages_common`).
+            let aborted = owned_options
+                .as_ref()
+                .and_then(|o| o.signal.as_ref())
+                .map(|rx| *rx.borrow())
+                .unwrap_or(false);
+            let reason = if aborted {
+                StopReason::Aborted
+            } else {
+                StopReason::Error
+            };
             let _ = tx.send(AssistantMessageEvent::Error {
-                reason: StopReason::Error,
+                reason: reason.clone(),
                 error: AssistantMessage {
                     provider_thinking_level: None,
                     content: vec![],
@@ -1146,7 +1161,7 @@ fn stream_anthropic_common(
                     response_id: None,
                     diagnostics: None,
                     usage: Usage::default(),
-                    stop_reason: StopReason::Error,
+                    stop_reason: reason,
                     error_message: Some(e.to_string()),
                     raw_stop_reason: None,
                     end_turn: None,
@@ -3027,5 +3042,43 @@ mod abort_tests {
             }
             other => panic!("expected Error(Aborted), got {other:?}"),
         }
+    }
+
+    /// A signal that is already aborted before the request is sent must still
+    /// surface as `StopReason::Aborted`. TS wraps the whole stream attempt in
+    /// one try/catch and sets `stopReason = signal.aborted ? "aborted" :
+    /// "error"`, so the pre-request abort check must not degrade to `Error`
+    /// (regression: after a user stop during a tool call the next provider
+    /// request recorded `stopReason: "error", errorMessage: "Request was
+    /// aborted"` — session 01a22fa4-9f81-7940-8d89-1794caf8c349, 2026-12-01
+    /// 06:06:48).
+    #[tokio::test]
+    async fn pre_aborted_signal_marks_error_as_aborted() {
+        let model = abort_test_model("127.0.0.1:1");
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let opts = StreamOptions {
+            api_key: Some("test-key".into()),
+            signal: Some(rx),
+            ..Default::default()
+        };
+        let mut stream = stream_anthropic(&model, &context, Some(&opts));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("pre-aborted stream must finish promptly"))
+            .unwrap_or_else(|| panic!("stream must yield the terminal error event"));
+        match event {
+            AssistantMessageEvent::Error { reason, error } => {
+                assert_eq!(reason, StopReason::Aborted);
+                assert_eq!(error.stop_reason, StopReason::Aborted);
+                assert_eq!(error.error_message.as_deref(), Some("Request was aborted"));
+            }
+            other => panic!("expected Error(Aborted), got {other:?}"),
+        }
+        assert!(stream.next().await.is_none());
     }
 }
